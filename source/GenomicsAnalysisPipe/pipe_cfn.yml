@@ -70,34 +70,13 @@ Resources:
           - id: W32
             reason: Artifact outputs are encrypted by default.
 
-  CodeBuildOmicsResourcesProject:
-    Type: AWS::CodeBuild::Project
-    DependsOn:
-      - BuildBucket
-      - CodeBuildRole
-      - ResourcesBucket
-    Properties:
-      Name: !Sub ${ResourcePrefix}OmicsResources
-      Description: !Sub ${ResourcePrefix}OmicsResources
-      Artifacts:
-        Type: CODEPIPELINE
-      Environment:
-        Type: LINUX_CONTAINER
-        ComputeType: BUILD_GENERAL1_SMALL
-        Image: aws/codebuild/amazonlinux2-x86_64-standard:2.0
-        EnvironmentVariables:
-          - Name: RESOURCES_BUCKET
-            Value: !Sub ${ResourcesBucket}
-      ServiceRole: !Sub ${CodeBuildRole.Arn}
-      Source:
-        Type: CODEPIPELINE
-        BuildSpec: omicsresources_buildspec.yml            
-    Metadata:
-      cfn_nag:
-        rules_to_suppress:
-          - id: W32
-            reason: Artifact outputs are encrypted by default.
-            
+  # CodeBuildOmicsResourcesProject was removed with the HealthOmics Variant /
+  # Annotation Stores (closed to new customers 2025-11-07). It existed only to
+  # pip-install crhelper and zip the six store Lambdas
+  # (create/import x reference/variant/annotation) to s3://.../artifacts/.
+  # The S3 Tables and VEP stacks carry their Lambda code inline
+  # (Code.ZipFile) or on a published layer, so there is nothing left to build.
+
   Repo:
     DeletionPolicy: Retain
     Type: AWS::CodeCommit::Repository
@@ -147,17 +126,6 @@ Resources:
                 - Name: SourceStageOutput
               OutputArtifacts:
                 - Name: QuicksightTemplate
-            - Name: OmicsResources
-              ActionTypeId:
-                Category: Build
-                Owner: AWS
-                Provider: CodeBuild
-                Version: 1
-              RunOrder: 1
-              Configuration:
-                ProjectName: !Sub ${ResourcePrefix}OmicsResources
-              InputArtifacts:
-                - Name: SourceStageOutput
         - Name: CreateStack
           Actions:
             - Name: CreateGenomicsStack
@@ -209,28 +177,69 @@ Resources:
                 - Name: SourceStageOutput
               OutputArtifacts: []
               RunOrder: 4
-            - Name: CreateOmicsStack
+            # Replaces CreateOmicsStack (HealthOmics Variant / Annotation
+            # Stores, closed to new customers 2025-11-07). VEP must run BEFORE
+            # the S3 Tables loader, so these two are ordered rather than
+            # parallel: the VEP stack registers the workflow and stages the
+            # offline cache, and the S3 Tables stack subscribes to the run's
+            # completion event to trigger the Iceberg load.
+            - Name: CreateVepStack
               ActionTypeId:
                 Category: Deploy
                 Owner: AWS
                 Provider: CloudFormation
                 Version: 1
               Configuration:
-                StackName: !Sub ${ResourcePrefix}-Omics
+                StackName: !Sub ${ResourcePrefix}-Vep
                 ActionMode: CREATE_UPDATE
                 Capabilities: CAPABILITY_NAMED_IAM
                 RoleArn: !Sub ${CloudFormationRole.Arn}
-                TemplatePath: !Sub SourceStageOutput::omics_cfn.yml
+                TemplatePath: !Sub SourceStageOutput::vep_cfn.yml
                 ParameterOverrides: !Sub |
                   {
-                    "OmicsResourcesS3Bucket" : "${ResourcesBucket}",
-                    "OmicsDataS3Bucket" : "${DataLakeBucket}",
-                    "OmicsResourcePrefix": "${ResourcePrefix}Omics"
+                    "ResourcePrefix": "${ResourcePrefixLowercase}-vep",
+                    "AssetsBucketName": "${ResourcesBucket}",
+                    "AssetsBucketPrefix": "assets/",
+                    "InputBucketName": "${DataLakeBucket}",
+                    "VepCacheBucketName": "${ResourcesBucket}"
                   }
               InputArtifacts:
                 - Name: SourceStageOutput
               OutputArtifacts: []
               RunOrder: 4
+            # ParameterOverrides below sets ParticipantRoleName to the SageMaker
+            # notebook's execution role (code_cfn.yml RunbookRole). That is the
+            # principal the S3 Tables stack grants Lake Formation permissions to,
+            # and the notebook is what queries the Iceberg tables in this
+            # solution -- there is no Workshop Studio participant role here.
+            # It previously passed "${ResourcePrefix}", a role name that does not
+            # exist, so the grants landed on nothing.
+            - Name: CreateS3TablesStack
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: 1
+              Configuration:
+                StackName: !Sub ${ResourcePrefix}-S3Tables
+                ActionMode: CREATE_UPDATE
+                Capabilities: CAPABILITY_NAMED_IAM
+                RoleArn: !Sub ${CloudFormationRole.Arn}
+                TemplatePath: !Sub SourceStageOutput::s3tables_cfn.yml
+                ParameterOverrides: !Sub |
+                  {
+                    "ResourcePrefix": "${ResourcePrefixLowercase}",
+                    "AssetsBucketName": "${ResourcesBucket}",
+                    "AssetsBucketPrefix": "assets/",
+                    "PyIcebergLayerS3Bucket": "${ResourcesBucket}",
+                    "CdkAssetsBucket": "${ResourcesBucket}",
+                    "VepOutputBucket": "${DataLakeBucket}",
+                    "ParticipantRoleName": "${ResourcePrefixLowercase}-runbook-${AWS::Region}"
+                  }
+              InputArtifacts:
+                - Name: SourceStageOutput
+              OutputArtifacts: []
+              RunOrder: 5
             - Name: SaveQuicksightStack
               ActionTypeId:
                 Category: Deploy
@@ -243,7 +252,7 @@ Resources:
               InputArtifacts:
                 - Name: QuicksightTemplate
               OutputArtifacts: []
-              RunOrder: 5
+              RunOrder: 6
 
   CloudFormationRole:
     Type: AWS::IAM::Role
@@ -277,6 +286,13 @@ Resources:
                   - iam:GetRole
                 Resource:
                   - !Sub arn:aws:iam::${AWS::AccountId}:role/${ResourcePrefix}*
+                  # The S3 Tables and VEP stacks name their roles from a
+                  # LOWERCASE prefix, because the same prefix also builds S3
+                  # bucket ARNs (s3tables_cfn.yml line 522) and bucket names
+                  # cannot contain uppercase. IAM ARN matching is
+                  # case-sensitive, so ${ResourcePrefix}* alone would not match
+                  # them and every role creation would be denied.
+                  - !Sub arn:aws:iam::${AWS::AccountId}:role/${ResourcePrefixLowercase}*
               - Effect: Allow
                 Action:
                   - glue:CreateJob
@@ -359,21 +375,33 @@ Resources:
                   - lambda:UpdateFunctionConfiguration
                 Resource:
                   - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}*
+                  # Lowercase-prefixed functions from the S3 Tables / VEP
+                  # stacks; see the IAM role note above.
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefixLowercase}*
               - Effect: Allow
                 Action:
                   - lambda:PublishLayerVersion
                   - lambda:DeleteLayerVersion
                   - lambda:GetLayerVersion
                 Resource:
-                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:OmicsApiModels
-                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:OmicsApiModels:*
+                  # Was the OmicsApiModels layer, which supplied the boto3
+                  # service model overrides the Variant/Annotation Store
+                  # Lambdas needed. Now it is the PyIceberg layer that the
+                  # S3 Tables schema Lambda runs on.
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:${ResourcePrefixLowercase}-pyiceberg-layer
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:${ResourcePrefixLowercase}-pyiceberg-layer:*
               - Effect: Allow
                 Action:
                   - athena:GetWorkGroup
                   - athena:CreateWorkGroup
                   - athena:DeleteWorkGroup
-                Resource: 
+                  - athena:TagResource
+                  - athena:UntagResource
+                Resource:
                   - !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ResourcePrefixLowercase}-${AWS::Region}
+                  # s3tables_cfn.yml creates "<prefix>-workgroup" for querying
+                  # the Iceberg tables; it is a second workgroup, not a rename.
+                  - !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ResourcePrefixLowercase}-workgroup
               - Effect: Allow
                 Action:
                   - kms:CreateKey
@@ -418,6 +446,97 @@ Resources:
                 Resource:
                   - !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:notebook-instance-lifecycle-config/${ResourcePrefixLowercase}*
                   - !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:notebook-instance/${ResourcePrefixLowercase}*
+              # --- S3 Tables + VEP path (replaces the Variant/Annotation Stores) ---
+              # CodeBuild projects: the VEP stack builds/pushes the VEP image
+              # and stages the offline cache; the S3 Tables stack runs the
+              # Iceberg loader.
+              - Effect: Allow
+                Action:
+                  - codebuild:CreateProject
+                  - codebuild:UpdateProject
+                  - codebuild:DeleteProject
+                  - codebuild:BatchGetProjects
+                Resource:
+                  - !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${ResourcePrefixLowercase}*
+              - Effect: Allow
+                Action:
+                  - ecr:CreateRepository
+                  - ecr:DeleteRepository
+                  - ecr:DescribeRepositories
+                  - ecr:TagResource
+                Resource:
+                  - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/ensemblorg/ensembl-vep
+              - Effect: Allow
+                Action:
+                  - events:PutRule
+                  - events:DeleteRule
+                  - events:DescribeRule
+                  - events:PutTargets
+                  - events:RemoveTargets
+                Resource:
+                  - !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${ResourcePrefixLowercase}*
+              # HealthOmics WORKFLOWS (not the retired analytics stores).
+              # CreateWorkflow has no resource-level scoping, so this is '*'
+              # with the action list held to workflow operations only.
+              - Effect: Allow
+                Action:
+                  - omics:CreateWorkflow
+                  - omics:GetWorkflow
+                  - omics:DeleteWorkflow
+                  - omics:UpdateWorkflow
+                  - omics:ListWorkflows
+                  - omics:TagResource
+                  - omics:UntagResource
+                  - omics:ListTagsForResource
+                Resource: '*'
+              # s3tables:* has no useful resource-level scoping for bucket
+              # creation, and the table bucket name is not known until the
+              # custom resource runs.
+              - Effect: Allow
+                Action:
+                  - s3tables:CreateTableBucket
+                  - s3tables:DeleteTableBucket
+                  - s3tables:GetTableBucket
+                  - s3tables:ListTableBuckets
+                  - s3tables:CreateNamespace
+                  - s3tables:DeleteNamespace
+                  - s3tables:GetNamespace
+                  - s3tables:ListNamespaces
+                  - s3tables:CreateTable
+                  - s3tables:DeleteTable
+                  - s3tables:GetTable
+                  - s3tables:ListTables
+                  - s3tables:GetTableMetadataLocation
+                  - s3tables:UpdateTableMetadataLocation
+                  - s3tables:PutTableData
+                  - s3tables:GetTableData
+                Resource: '*'
+              # Registering the table bucket with Lake Formation so the
+              # s3tablescatalog federated catalog becomes visible to Athena.
+              - Effect: Allow
+                Action:
+                  - lakeformation:RegisterResource
+                  - lakeformation:DeregisterResource
+                  - lakeformation:DescribeResource
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - glue:CreateCatalog
+                  - glue:DeleteCatalog
+                  - glue:GetCatalog
+                  - glue:GetCatalogs
+                Resource: '*'
+              # NOTE: the Deny below still blocks Put/GetDataLakeSettings, so
+              # the S3TablesIntegration Lambda cannot add itself or the
+              # participant role as a Lake Formation administrator through
+              # this role. That Lambda already treats the failure as
+              # non-fatal (it logs a warning and continues), so the stack
+              # still completes -- but `s3tablescatalog` will not be visible
+              # in Athena until an administrator is registered by hand. This
+              # is the documented manual step in the workshop's Lake
+              # Formation section; it is deliberately NOT granted here
+              # because data lake settings are account-wide and the original
+              # solution denies them on purpose.
               - Effect: Deny
                 Action:
                   - lakeformation:GetDataLakeSettings
@@ -427,7 +546,7 @@ Resources:
       cfn_nag:
         rules_to_suppress:
           - id: W11
-            reason: Glue does not support resource-level permissions for these actions.
+            reason: Glue, HealthOmics workflow, S3 Tables and Lake Formation registration actions do not support resource-level permissions.
             
   CodeBuildRole:
     Type: AWS::IAM::Role
@@ -504,7 +623,8 @@ Resources:
                 Resource:
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ResourcePrefix}-Genomics/*
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ResourcePrefix}-Imaging/*
-                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ResourcePrefix}-Omics/*
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ResourcePrefix}-Vep/*
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ResourcePrefix}-S3Tables/*
         - PolicyName: IamAccess
           PolicyDocument:
             Version: 2012-10-17
@@ -547,7 +667,6 @@ Resources:
                 Effect: Allow
                 Resource:
                   - !GetAtt CodeBuildCopyResourcesProject.Arn
-                  - !GetAtt CodeBuildOmicsResourcesProject.Arn
         - PolicyName: CodeCommitAccess
           PolicyDocument:
             Version: 2012-10-17

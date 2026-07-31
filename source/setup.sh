@@ -91,6 +91,34 @@ copy_test_data() {
   copy_and_upload s3://${artifact_bucket}/${artifact_key_prefix}/references/hg38/Homo_sapiens_assembly38.fasta s3://${data_lake_bucket}/references/hg38/Homo_sapiens_assembly38.fasta Homo_sapiens_assembly38.fasta 
 }
 
+copy_genomics_assets() {
+  local artifact_bucket=${1}
+  local artifact_key_prefix=${2}
+  local pipe_stackname=${3}
+
+  local resources_bucket=$(aws cloudformation describe-stacks --stack-name ${pipe_stackname} --query 'Stacks[].Outputs[?OutputKey==`ResourcesBucket`].OutputValue' --output text)
+
+  # Assets the S3 Tables and VEP stacks read at CREATE time (they replaced the
+  # HealthOmics Variant/Annotation Stores):
+  #   vep-offline-workflow.zip  -> Omics::Workflow definition (main.nf at root)
+  #   pyiceberg_layer.zip       -> layer for the Iceberg schema Lambda
+  #   na12_chr22.vcf.gz         -> VEP input
+  #   vep_cache_..._chr22.tar.gz-> VEP offline cache subset
+  #   clinvar_chr22.vcf.gz      -> ClinVar side of the 4-key JOIN
+  # These MUST be in place before the pipeline reaches the CreateStack stage,
+  # which is why this runs before clone_and_commit triggers the pipeline.
+  for asset in \
+      workflows/nextflow/vep-offline-workflow.zip \
+      lambda-layers/pyiceberg_layer.zip \
+      na12_chr22.vcf.gz \
+      clinvar_chr22.vcf.gz \
+      vep/vep_cache_homo_sapiens_114_GRCh38_chr22.tar.gz ; do
+    echo "Staging assets/${asset} -> s3://${resources_bucket}/assets/${asset}"
+    aws s3 cp "s3://${artifact_bucket}/${artifact_key_prefix}/assets/${asset}" \
+              "s3://${resources_bucket}/assets/${asset}" --copy-props none
+  done
+}
+
 setup() {
 
   local resource_prefix=$1
@@ -109,6 +137,10 @@ setup() {
   # Create stacks
   create_stack "${zone_stackname}" "${zone_dir}/zone_cfn.yml" "${resource_prefix}"
   create_stack "${pipe_stackname}" "${pipe_dir}/pipe_cfn.yml" "${resource_prefix}"
+
+  # Stage the S3 Tables / VEP assets BEFORE the commit below, because that
+  # commit is what triggers the pipeline that deploys the stacks reading them.
+  copy_genomics_assets "${artifact_bucket}" "${artifact_key_prefix}" "${pipe_stackname}"
 
   # Clone and commit resources
   cd "${pipe_dir}"; clone_and_commit "${zone_stackname}"; cd ..
