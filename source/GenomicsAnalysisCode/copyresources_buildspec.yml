@@ -8,6 +8,14 @@ phases:
       - apt-get update -y
   build:
     commands:
+      # Syncs to the bucket ROOT, which is why resources/lambda-assets/ lands at
+      # s3://${RESOURCES_BUCKET}/lambda-assets/ -- exactly the CdkAssetsPrefix
+      # default that s3tables_cfn.yml uses (pipe_cfn.yml overrides only
+      # CdkAssetsBucket). Those two zips are the CDK custom-resource provider
+      # bundles; nothing in this repo rebuilds them, and TableBucketProvider has
+      # no Condition, so CreateS3TablesStack fails at CREATE without them. This
+      # action is RunOrder 1 and that stack is RunOrder 5, so they are in place
+      # in time.
       - aws s3 sync ./resources s3://${RESOURCES_BUCKET} --size-only
 artifacts:
   files:

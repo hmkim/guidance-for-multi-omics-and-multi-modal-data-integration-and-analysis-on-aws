@@ -45,6 +45,14 @@ the resources below.
 - `deployment/check_template_copies.py` and `deployment/template-copies.txt`,
   which assert that each template copied between this repository and the
   companion workshop still matches its recorded hash.
+- `source/GenomicsAnalysisCode/resources/lambda-assets/`: the two CDK
+  custom-resource provider bundles that `s3tables_cfn.yml` loads its
+  `framework-onEvent` Lambda code from. The CDK app that synthesised the template
+  is not vendored here, so nothing rebuilds them and they are checked in;
+  `copyresources_buildspec.yml` syncs `resources/` to the bucket root, which puts
+  them at the `lambda-assets/` prefix the template defaults to. Without them
+  `CreateS3TablesStack` fails at CREATE, because `TableBucketProvider` carries no
+  `Condition` and is created on every deploy.
 
 ### Changed
 - The pipeline deploys the `vep` stack before the `s3tables` stack, because the
