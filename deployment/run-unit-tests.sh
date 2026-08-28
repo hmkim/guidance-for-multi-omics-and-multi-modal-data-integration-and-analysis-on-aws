@@ -248,6 +248,144 @@ for kind in ["role", "function"]:
 sys.exit(rc)
 PY
 
+step "[Test] no bulk artifact is staged that nothing reads"
+"$PYTHON" - "$source_dir" "$template_dir" <<'PY' || note_fail "orphaned bulk artifacts"
+import sys, os, re
+from cfnhelp import code, load
+
+src, dep = sys.argv[1], sys.argv[2]
+setup = code(os.path.join(src, "setup.sh"))
+rc = 0
+
+# Staging these four cost 3.16 GiB per deployment for data nobody read once
+# omics_cfn.yml went away with the retired HealthOmics stores. They are checked
+# by prefix rather than by filename: what makes them dead is that no consumer
+# targets the data-lake prefix, so a re-added copy under any filename is the
+# same bug.
+#
+# cfnhelp.code() strips comments, so the tombstones in setup.sh explaining the
+# removal do not match here.
+DEAD = {
+    "references/hg38/": "GRCh38 FASTA, 3.03 GiB",
+    "variants/1kg/": "1000 Genomes chr22 VCF, 66 MiB",
+    "variants/vcf/": "sample VCF, 9.8 MiB",
+    "annotation/clinvar/": "whole-genome ClinVar, 56 MiB",
+}
+for prefix, what in DEAD.items():
+    if prefix in setup:
+        print(f"  setup.sh stages {prefix} again ({what}); nothing reads it -- "
+              f"see copy_test_data")
+        rc = 1
+    else:
+        print(f"  OK setup.sh does not stage {prefix}")
+
+# The publish step must not carry them forward either, or the next release pays
+# the copy cost even though no deployment consumes it.
+for f in ["copy-static-files.sh", "build-s3-dist.sh"]:
+    body = code(os.path.join(dep, f))
+    back = [p for p in DEAD if p in body]
+    if back:
+        print(f"  {f} publishes {', '.join(back)} again")
+        rc = 1
+    else:
+        print(f"  OK {f} publishes none of them")
+
+# The claim above -- "nothing reads it" -- is what makes the removal safe, so
+# assert it instead of trusting the comment. Every Glue crawler S3 target must
+# stay under a prefix the TCGA/TCIA ETL owns; a crawler pointed at /variants or
+# /references would mean the data has to come back.
+def flat(v):
+    """Path is a !Join, so cfnhelp.load() leaves a nested [delimiter, [parts]].
+    Flatten to the joined string; !Ref parts stay as their logical name, which
+    is enough to tell which prefix the crawler points at."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        return "".join(flat(x) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return "".join(flat(x) for x in v)
+    return str(v)
+
+
+targets = []
+for f in ["GenomicsAnalysisCode/TCIA_etl.yaml", "TCIA_etl.yaml"]:
+    p = os.path.join(src, f)
+    if not os.path.isfile(p):
+        continue
+    for r in (load(p).get("Resources") or {}).values():
+        if r.get("Type") != "AWS::Glue::Crawler":
+            continue
+        for t in (r.get("Properties", {}).get("Targets", {}).get("S3Targets") or []):
+            targets.append(flat(t.get("Path", "")))
+
+if not targets:
+    print("  found no Glue crawler S3 targets; the check below proves nothing")
+    rc = 1
+else:
+    stray = [t for t in targets
+             if not re.search(r"/(tcga-[a-z]+|tcia-metadata)$", t)]
+    if stray:
+        print(f"  crawler targets outside /tcga-* and /tcia-metadata: {stray}. "
+              f"If one of these needs a bulk artifact, restore its staging.")
+        rc = 1
+    else:
+        print(f"  OK all {len(targets)} crawler S3 targets are TCGA/TCIA prefixes")
+
+# And the TCGA/TCIA zips those crawlers do read must still be staged. Trimming
+# 3.16 GiB is only a win if it did not take a live input with it.
+zips = ["tcga-clinical.zip", "tcga-cnv.zip", "tcga-expression.zip",
+        "tcga-mutation.zip", "tcia-metadata.zip", "tcga-summary.zip"]
+gone = [z for z in zips if z not in setup]
+if gone:
+    print(f"  setup.sh no longer stages {', '.join(gone)}, but crawlers read them")
+    rc = 1
+else:
+    print(f"  OK setup.sh still stages all {len(zips)} TCGA/TCIA zips")
+sys.exit(rc)
+PY
+
+step "[Test] buildspecs declare nothing their CodeBuild image cannot provide"
+"$PYTHON" - "$source_dir" <<'PY' || note_fail "buildspec / image mismatch"
+import sys, os, re
+
+import yaml
+
+src = sys.argv[1]
+path = os.path.join(src, "GenomicsAnalysisCode", "copyresources_buildspec.yml")
+with open(path) as f:
+    buildspec = yaml.safe_load(f)
+
+rc = 0
+phases = buildspec.get("phases") or {}
+if phases.get("install"):
+    print("  copyresources_buildspec.yml declares an install phase even though "
+          "the copy job only needs the AWS CLI baked into standard:5.0")
+    rc = 1
+else:
+    print("  OK copyresources_buildspec.yml has no unnecessary install phase")
+
+raw = open(path).read()
+active = "\n".join(
+    line for line in raw.splitlines()
+    if not line.lstrip().startswith("#")
+)
+for unsupported in ["apt-key", "apt-get", "python: 3.8"]:
+    if unsupported in active:
+        print(f"  copyresources_buildspec.yml still declares {unsupported}")
+        rc = 1
+    else:
+        print(f"  OK copyresources_buildspec.yml does not declare {unsupported}")
+
+commands = "\n".join((phases.get("build") or {}).get("commands") or [])
+if "aws s3 sync ./resources" in commands:
+    print("  OK CopyResources retains its S3 sync build command")
+else:
+    print("  copyresources_buildspec.yml lost its S3 sync build command")
+    rc = 1
+
+sys.exit(rc)
+PY
+
 step "[Test] setup.sh stages assets and teardown.sh removes both new stacks"
 "$PYTHON" - "$source_dir" <<'PY' || note_fail "setup/teardown scripts"
 import sys, os, re

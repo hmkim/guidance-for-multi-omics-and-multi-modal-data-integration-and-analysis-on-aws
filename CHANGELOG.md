@@ -74,6 +74,22 @@ the resources below.
 - `omics_cfn.yml`, `omicsresources_buildspec.yml`, and the six
   `resources/omics/*_lambda.py` custom resources that created and imported into
   the Reference, Variant, and Annotation stores.
+- Staging and publishing of the four bulk artifacts that only those stores read:
+  `references/hg38/Homo_sapiens_assembly38.fasta` (3.03 GiB),
+  `variants/1kg/ALL.chr22.shapeit2...filtNA.vcf.gz` (66 MiB),
+  `annotation/clinvar/clinvar.vcf.gz` (56 MiB) and
+  `variants/vcf/variants.vcf.gz` (9.8 MiB). `omics_cfn.yml` named all four as
+  parameter defaults, so with it gone nothing reads them: no Glue crawler targets
+  `/references`, `/variants` or `/annotation`, and neither the runbook nor the
+  workshop content queries them. That takes 3.16 GiB out of every deployment and
+  rather more in wall-clock, since `setup.sh` downloaded each file to the
+  CodeBuild volume and re-uploaded it — the FASTA alone moved ~6 GiB. The chr22
+  inputs the VEP workflow reads instead are staged by `copy_genomics_assets`.
+  The objects are untouched in `solutions-$REGION/v3.0.0`; only the four
+  `copy_and_upload` calls in `source/setup.sh`, the four `aws s3 cp` lines in
+  `deployment/copy-static-files.sh` and the four now-empty `mkdir`s in
+  `deployment/build-s3-dist.sh` are gone. The six TCGA/TCIA zips stay, and
+  `run-unit-tests.sh` gained a check that keeps it that way.
 
 ### Account and Region settings this release depends on
 - The `s3tables` stack adds its integration role to the AWS Lake Formation data

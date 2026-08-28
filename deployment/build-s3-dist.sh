@@ -69,10 +69,11 @@ replace="s/%%VERSION%%/$3/g"
 echo "sed -i '' -e $replace $template_dist_dir/*.template"
 sed -i '' -e $replace $template_dist_dir/*.template
 
-mkdir -p $build_dist_dir/references/hg38
-mkdir -p $build_dist_dir/variants/1kg/
-mkdir $build_dist_dir/variants/vcf/
-mkdir -p $build_dist_dir/annotation/clinvar/
+# Only /tcga remains. references/hg38, variants/1kg, variants/vcf and
+# annotation/clinvar were staging destinations for the four bulk artifacts that
+# omics_cfn.yml imported into the retired HealthOmics stores; setup.sh no longer
+# copies them, so publishing empty prefixes for them just invites someone to
+# refill them. See the note in source/setup.sh's copy_test_data.
 mkdir $build_dist_dir/tcga/
 
 echo "------------------------------------------------------------------------------"

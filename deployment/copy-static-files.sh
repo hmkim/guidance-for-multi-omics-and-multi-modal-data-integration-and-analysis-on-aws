@@ -8,10 +8,21 @@ if [ $# -eq 1 ]
     AWS_PROFILE=" --profile ${1}"
 fi
 
-aws s3 cp s3://solutions-$REGION/$SOLUTION_NAME/v3.0.0/annotation/clinvar/clinvar.vcf.gz s3://$DIST_OUTPUT_BUCKET-$REGION/$SOLUTION_NAME/$VERSION/annotation/clinvar/clinvar.vcf.gz --copy-props none $AWS_PROFILE
-aws s3 cp s3://solutions-$REGION/$SOLUTION_NAME/v3.0.0/variants/vcf/variants.vcf.gz s3://$DIST_OUTPUT_BUCKET-$REGION/$SOLUTION_NAME/$VERSION/variants/vcf/variants.vcf.gz --copy-props none $AWS_PROFILE
-aws s3 cp s3://solutions-$REGION/$SOLUTION_NAME/v3.0.0/references/hg38/Homo_sapiens_assembly38.fasta s3://$DIST_OUTPUT_BUCKET-$REGION/$SOLUTION_NAME/$VERSION/references/hg38/Homo_sapiens_assembly38.fasta --copy-props none $AWS_PROFILE
-aws s3 cp s3://solutions-$REGION/$SOLUTION_NAME/v3.0.0/variants/1kg/ALL.chr22.shapeit2_integrated_snvindels_v2a_27022019.GRCh38.phased.filtNA.vcf.gz s3://$DIST_OUTPUT_BUCKET-$REGION/$SOLUTION_NAME/$VERSION/variants/1kg/ALL.chr22.shapeit2_integrated_snvindels_v2a_27022019.GRCh38.phased.filtNA.vcf.gz --copy-props none $AWS_PROFILE
+# Four bulk artifacts are deliberately no longer published here:
+#
+#   references/hg38/Homo_sapiens_assembly38.fasta                      3.03 GiB
+#   variants/1kg/ALL.chr22.shapeit2...filtNA.vcf.gz                    66   MiB
+#   annotation/clinvar/clinvar.vcf.gz                                  56   MiB
+#   variants/vcf/variants.vcf.gz                                       9.8  MiB
+#
+# omics_cfn.yml was their only consumer and it is gone with the HealthOmics
+# variant and annotation stores. setup.sh no longer stages them, so copying them
+# forward each release would move 3.16 GiB per Region for nothing. The chr22
+# inputs the VEP workflow reads instead are in the assets/ block below.
+#
+# They are still in solutions-$REGION/v3.0.0, so a release that needs them back
+# only has to restore these four lines. Nothing is deleted from the source
+# bucket by this change.
 
 # S3 Tables + VEP assets (replace the HealthOmics Variant/Annotation Stores).
 # These are NOT in solutions-$REGION/v3.0.0 -- they are produced by the

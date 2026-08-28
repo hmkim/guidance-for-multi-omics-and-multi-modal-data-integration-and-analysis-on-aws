@@ -60,16 +60,6 @@ copy_unpack_zip() {
   rm -rf stage temporary.zip
 }
 
-copy_and_upload() {
-  local source_artifact=${1}
-  local dest_artifact=${2}
-  local filename=${3}
-
-  aws s3 cp ${source_artifact} ${filename}
-  aws s3 cp ${filename} ${dest_artifact}
-  rm ${filename}
-}
-
 copy_test_data() {
   local artifact_bucket=${1}
   local artifact_key_prefix=${2}
@@ -84,11 +74,29 @@ copy_test_data() {
   copy_unpack_zip s3://${artifact_bucket}/${artifact_key_prefix}/tcga/tcga-mutation.zip s3://${data_lake_bucket}/
   copy_unpack_zip s3://${artifact_bucket}/${artifact_key_prefix}/tcga/tcia-metadata.zip s3://${data_lake_bucket}/
   copy_unpack_zip s3://${artifact_bucket}/${artifact_key_prefix}/tcga/tcga-summary.zip s3://${data_lake_bucket}/
-  
-  copy_and_upload s3://${artifact_bucket}/${artifact_key_prefix}/annotation/clinvar/clinvar.vcf.gz s3://${data_lake_bucket}/annotation/vcf/clinvar/clinvar.vcf.gz clinvar.vcf.gz 
-  copy_and_upload s3://${artifact_bucket}/${artifact_key_prefix}/variants/vcf/variants.vcf.gz s3://${data_lake_bucket}/variants/vcf/variants.vcf.gz variants.vcf.gz
-  copy_and_upload s3://${artifact_bucket}/${artifact_key_prefix}/variants/1kg/ALL.chr22.shapeit2_integrated_snvindels_v2a_27022019.GRCh38.phased.filtNA.vcf.gz s3://${data_lake_bucket}/variants/1kg/ALL.chr22.shapeit2_integrated_snvindels_v2a_27022019.GRCh38.phased.filtNA.vcf.gz ALL.chr22.shapeit2_integrated_snvindels_v2a_27022019.GRCh38.phased.filtNA.vcf.gz  
-  copy_and_upload s3://${artifact_bucket}/${artifact_key_prefix}/references/hg38/Homo_sapiens_assembly38.fasta s3://${data_lake_bucket}/references/hg38/Homo_sapiens_assembly38.fasta Homo_sapiens_assembly38.fasta 
+
+  # Four bulk artifacts used to be staged here as well and are not any more:
+  #
+  #   references/hg38/Homo_sapiens_assembly38.fasta                    3.03 GiB
+  #   variants/1kg/ALL.chr22.shapeit2...filtNA.vcf.gz                  66   MiB
+  #   annotation/clinvar/clinvar.vcf.gz                                56   MiB
+  #   variants/vcf/variants.vcf.gz                                     9.8  MiB
+  #
+  # Their only consumer was omics_cfn.yml, which named all four as parameter
+  # defaults and imported them into the HealthOmics reference, variant and
+  # annotation stores. Those stores closed to new customers on 2025-11-07 and
+  # that template is gone, so the copies were dead weight: no Glue crawler
+  # targets /references, /variants or /annotation -- every crawler S3 target in
+  # TCIA_etl.yaml is under /tcga-* or /tcia-metadata -- and nothing in the
+  # runbook or the workshop content queries them.
+  #
+  # Removing them takes 3.16 GiB out of every deployment, and more than that in
+  # wall-clock: copy_and_upload downloaded each file to the CodeBuild volume and
+  # re-uploaded it, so the FASTA alone moved ~6 GiB. VEP now reads the chr22
+  # inputs staged by copy_genomics_assets below instead.
+  #
+  # The TCGA/TCIA zips above stay: their crawlers and the QuickSight dashboards
+  # are unchanged by the S3 Tables migration.
 }
 
 copy_genomics_assets() {

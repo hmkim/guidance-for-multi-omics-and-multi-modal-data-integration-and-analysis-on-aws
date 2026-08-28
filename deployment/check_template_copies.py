@@ -56,10 +56,49 @@ GENERATED = [
 WORKSHOP_PUBLISHED = (
     "static/genomics-tertiary-analysis-and-data-lakes-using-aws-glue-and-amazon-athena.template"
 )
+# The workshop repo deliberately replaces the published Solution.zip fetch with
+# a pre-patched archive hosted behind a Workshop Studio Asset Static URL. Keep
+# the full replacement literal here: a one-line substitution would let its
+# rationale or URL drift without failing this check.
+GUIDANCE_SOLUTION_FETCH = """\
+                - aws s3 cp s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY_PREFIX/Solution.zip ."""
+WORKSHOP_SOLUTION_FETCH = """\
+                # Workshop fix (SO0077 v3.0.0): the upstream Solution.zip in aws-genomics-static cannot
+                # provision this workshop on two counts. Its CopyResources CodeBuild project runs on
+                # aws/codebuild/standard:4.0 (Ubuntu 18.04), whose pre-baked Corretto apt key is expired,
+                # so `apt-get update -y` exits 100 at RunOrder 1; and at RunOrder 4 it creates the
+                # HealthOmics variant and annotation stores, closed to new customers on 2025-11-07, while
+                # this workshop teaches the same analysis on S3 Tables. We therefore pull a pre-patched
+                # archive: standard:7.0, no apt step, no retired stores, S3 Tables runbook.
+                # scripts/build_solution_zip.sh rebuilds it from the published upstream and prints and
+                # verifies every change, so the patch set is auditable rather than a binary to trust.
+                #
+                # curl, not `aws s3 cp`: this object has a Workshop Studio Asset Static URL, which is what
+                # makes it readable anonymously over HTTPS, so the CodeBuild role needs no extra grant --
+                # its S3Access policy below is scoped to aws-genomics-static-${AWS::Region} only. Nothing
+                # else in the assets bucket has an ASU, and without one a key returns 403; moving more
+                # inputs here means creating an ASU per object, not just re-uploading.
+                #
+                # The ASU fans the object out to a per-Region mirror set. The us-east-1 URL is fine from
+                # any Region -- it only says where the archive is stored, not where the stack is built --
+                # and hardcoding one mirror keeps this line identical across Regions.
+                #
+                # The TCGA/TCIA data files and SolutionSetup.zip still come from aws-genomics-static
+                # via the ARTIFACT_BUCKET/ARTIFACT_KEY_PREFIX environment variables below (unchanged):
+                # 1.35 GiB, of which tcga-cnv.zip alone is 1.13 GiB -- past the 1 GB per-file limit
+                # on a workshop asset bucket, and moving them would make this workshop the
+                # redistributor of TCGA/TCIA data.
+                #
+                # This block is the ONLY intended divergence from the guidance repo's setup_cfn.yml.
+                # deployment/check_template_copies.py pins it as a publish substitution, so every other
+                # line here still has to match -- and `--update` will not silently delete it.
+                - curl -fsSL "https://ws-assets-prod-iad-r-iad-ed304a55c2ca1aee.s3.us-east-1.amazonaws.com/ea7f6df9-9508-47d3-aa03-747631fa7e74/genomics-solution/Solution.zip" -o Solution.zip"""
+
 PUBLISH_SUBSTITUTIONS = [
     ("S3Bucket: '%%BUCKET_NAME%%'", "S3Bucket: 'aws-genomics-static'"),
     ("KeyPrefix: '%%SOLUTION_NAME%%/%%VERSION%%'",
      "KeyPrefix: 'genomics-tertiary-analysis-and-data-lakes-using-aws-glue-and-amazon-athena/latest'"),
+    (GUIDANCE_SOLUTION_FETCH, WORKSHOP_SOLUTION_FETCH),
 ]
 
 
