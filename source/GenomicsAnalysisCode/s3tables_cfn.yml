@@ -1,0 +1,2520 @@
+Description: S3 Tables infrastructure for genomics data storage and analytics
+Parameters:
+  ResourcePrefix:
+    Type: String
+    Default: genomics
+    Description: Prefix for resource names
+  ExistingAthenaBucket:
+    Type: String
+    Default: ""
+    Description: Name of existing Athena results bucket (leave empty to create new)
+  AthenaResultsBucketPrefix:
+    Type: String
+    Default: athena-results
+    Description: Prefix for Athena query results bucket
+  PyIcebergLayerS3Bucket:
+    Type: String
+    Default: ""
+    Description: S3 bucket containing PyIceberg Lambda layer ZIP file (leave empty to skip table creation)
+  PyIcebergLayerS3Key:
+    Type: String
+    Default: lambda-layers/pyiceberg_layer.zip
+    Description: S3 key for PyIceberg Lambda layer ZIP file
+  EnableDataLoading:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable automatic data loading into S3 Tables after table creation
+  VepOutputBucket:
+    Type: String
+    Default: ""
+    Description: S3 bucket containing VEP annotated VCF output. Leave empty to use the VEP stack's default name (omics-output-REGION-ACCOUNTID).
+  TableBucketSuffix:
+    Type: String
+    Default: ""
+    Description: Optional suffix for S3 Table Bucket name (use if bucket name conflicts with soft-deleted bucket)
+  BootstrapVersion:
+    Type: String
+    Default: "21"
+    Description: Version of the CDK Bootstrap resources (no longer required)
+  CdkAssetsBucket:
+    Type: String
+    Default: ""
+    Description: S3 bucket for CDK assets (Lambda code). Required for Lambda provider functions.
+  CdkAssetsPrefix:
+    Type: String
+    Default: "lambda-assets/"
+    Description: S3 prefix for CDK assets (Lambda code).
+  AssetsBucketName:
+    Type: String
+    Default: ""
+    Description: S3 bucket containing workshop assets (clinvar.vcf.gz, etc.)
+  AssetsBucketPrefix:
+    Type: String
+    Default: "assets/"
+    Description: S3 prefix for workshop assets
+  ParticipantRoleName:
+    Type: String
+    Default: WSParticipantRole
+    Description: IAM role name of workshop participants who will query S3 Tables via Athena. This role is added as a Lake Formation data lake admin and granted permissions on the created databases and tables.
+Conditions:
+  CreateAthenaBucket:
+    Fn::Equals:
+      - Ref: ExistingAthenaBucket
+      - ""
+  CreateTables:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: PyIcebergLayerS3Bucket
+          - ""
+  LoadData:
+    Fn::And:
+      - Condition: CreateTables
+      - Fn::Equals:
+          - Ref: EnableDataLoading
+          - "true"
+  HasAssetsBucket:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: AssetsBucketName
+          - ""
+  # VepOutputBucket was declared and documented as "leave empty to auto-detect"
+  # but never read anywhere -- the loader's bucket name was hardcoded, so setting
+  # the parameter silently did nothing. Honour it instead, falling back to the
+  # VEP stack's naming convention when empty.
+  HasVepOutputBucket:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: VepOutputBucket
+          - ""
+Resources:
+  AthenaResultsBucket879938FA:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      BucketName:
+        Fn::Sub: ${AthenaResultsBucketPrefix}-${AWS::Region}-${AWS::AccountId}
+      LifecycleConfiguration:
+        Rules:
+          - ExpirationInDays: 7
+            Id: DeleteOldResults
+            Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Metadata:
+      aws:cdk:path: S3TablesStack/AthenaResultsBucket/Resource
+    Condition: CreateAthenaBucket
+  GenomicsAthenaWorkgroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Description: Workgroup for genomics data queries on S3 Tables
+      Name:
+        Fn::Sub: ${ResourcePrefix}-workgroup
+      State: ENABLED
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: true
+        ResultConfiguration:
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+          OutputLocation:
+            Fn::Sub:
+              - "s3://${BucketName}/"
+              - BucketName:
+                  Fn::If:
+                    - CreateAthenaBucket
+                    - Ref: AthenaResultsBucket879938FA
+                    - Ref: ExistingAthenaBucket
+    Metadata:
+      aws:cdk:path: S3TablesStack/GenomicsAthenaWorkgroup
+  S3TableBucketLambdaRoleBF7EB70F:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+        Version: "2012-10-17"
+      ManagedPolicyArns:
+        - Fn::Join:
+            - ""
+            - - "arn:"
+              - Ref: AWS::Partition
+              - :iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyDocument:
+            Statement:
+              - Action:
+                  - s3tables:CreateNamespace
+                  - s3tables:CreateTableBucket
+                  - s3tables:DeleteNamespace
+                  - s3tables:DeleteTableBucket
+                  - s3tables:GetNamespace
+                  - s3tables:GetTableBucket
+                  - s3tables:ListNamespaces
+                  - s3tables:ListTableBuckets
+                Effect: Allow
+                Resource: "*"
+            Version: "2012-10-17"
+          PolicyName: S3TableBucketLambdaPolicy
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-s3table-lambda-role-${AWS::Region}
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    Metadata:
+      aws:cdk:path: S3TablesStack/S3TableBucketLambdaRole/Resource
+  S3TableBucketLambdaCE26FBBC:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        ZipFile: |
+          
+          import boto3
+          import json
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+              
+              request_type = event['RequestType']
+              properties = event['ResourceProperties']
+              bucket_name = properties['BucketName']
+              namespaces = properties.get('Namespaces', [])
+              
+              s3tables = boto3.client('s3tables')
+              response_data = {}
+              
+              bucket_arn = None
+
+              try:
+                  if request_type == 'Create':
+                      # Create S3 Table Bucket
+                      logger.info(f"Creating S3 Table Bucket: {bucket_name}")
+                      try:
+                          result = s3tables.create_table_bucket(name=bucket_name)
+                          bucket_arn = result['arn']
+                          response_data['TableBucketArn'] = bucket_arn
+                          logger.info(f"Created bucket with ARN: {bucket_arn}")
+                      except s3tables.exceptions.ConflictException:
+                          logger.info(f"Bucket {bucket_name} already exists, looking it up...")
+                          buckets = s3tables.list_table_buckets()
+                          for b in buckets.get('tableBuckets', []):
+                              if b['name'] == bucket_name:
+                                  bucket_arn = b['arn']
+                                  response_data['TableBucketArn'] = bucket_arn
+                                  logger.info(f"Found existing bucket with ARN: {bucket_arn}")
+                                  break
+                          if not bucket_arn:
+                              raise Exception(f"Bucket {bucket_name} exists but could not be found in list")
+
+                      # Create namespaces only if we have a valid bucket_arn
+                      if bucket_arn:
+                          for ns in namespaces:
+                              try:
+                                  logger.info(f"Creating namespace: {ns}")
+                                  s3tables.create_namespace(
+                                      tableBucketARN=bucket_arn,
+                                      namespace=[ns]
+                                  )
+                              except s3tables.exceptions.ConflictException:
+                                  logger.info(f"Namespace {ns} already exists")
+                      
+                      return {
+                          'PhysicalResourceId': bucket_name,
+                          'Data': response_data
+                      }
+                  
+                  elif request_type == 'Update':
+                      return {'PhysicalResourceId': bucket_name}
+                  
+                  elif request_type == 'Delete':
+                      logger.info(f"Delete requested - bucket {bucket_name} preserved")
+                      return {'PhysicalResourceId': bucket_name}
+              
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  raise
+      FunctionName:
+        Fn::Sub: ${ResourcePrefix}-create-s3table-bucket
+      Handler: index.handler
+      Role:
+        Fn::GetAtt:
+          - S3TableBucketLambdaRoleBF7EB70F
+          - Arn
+      Runtime: python3.12
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      Timeout: 300
+    DependsOn:
+      - S3TableBucketLambdaRoleBF7EB70F
+    Metadata:
+      aws:cdk:path: S3TablesStack/S3TableBucketLambda/Resource
+  TableBucketProviderframeworkonEventServiceRole381DB7C0:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+        Version: "2012-10-17"
+      ManagedPolicyArns:
+        - Fn::Join:
+            - ""
+            - - "arn:"
+              - Ref: AWS::Partition
+              - :iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    Metadata:
+      aws:cdk:path: S3TablesStack/TableBucketProvider/framework-onEvent/ServiceRole/Resource
+  TableBucketProviderframeworkonEventServiceRoleDefaultPolicy9F85079B:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource:
+              - Fn::GetAtt:
+                  - S3TableBucketLambdaCE26FBBC
+                  - Arn
+              - Fn::Join:
+                  - ""
+                  - - Fn::GetAtt:
+                        - S3TableBucketLambdaCE26FBBC
+                        - Arn
+                    - :*
+          - Action: lambda:GetFunction
+            Effect: Allow
+            Resource:
+              Fn::GetAtt:
+                - S3TableBucketLambdaCE26FBBC
+                - Arn
+        Version: "2012-10-17"
+      PolicyName: TableBucketProviderframeworkonEventServiceRoleDefaultPolicy9F85079B
+      Roles:
+        - Ref: TableBucketProviderframeworkonEventServiceRole381DB7C0
+    Metadata:
+      aws:cdk:path: S3TablesStack/TableBucketProvider/framework-onEvent/ServiceRole/DefaultPolicy/Resource
+  TableBucketProviderframeworkonEvent098F427D:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57.zip
+      Description: AWS CDK resource provider framework - onEvent (S3TablesStack/TableBucketProvider)
+      Environment:
+        Variables:
+          USER_ON_EVENT_FUNCTION_ARN:
+            Fn::GetAtt:
+              - S3TableBucketLambdaCE26FBBC
+              - Arn
+      Handler: framework.onEvent
+      LoggingConfig:
+        ApplicationLogLevel: FATAL
+        LogFormat: JSON
+      Role:
+        Fn::GetAtt:
+          - TableBucketProviderframeworkonEventServiceRole381DB7C0
+          - Arn
+      Runtime: nodejs22.x
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      Timeout: 900
+    DependsOn:
+      - TableBucketProviderframeworkonEventServiceRoleDefaultPolicy9F85079B
+      - TableBucketProviderframeworkonEventServiceRole381DB7C0
+    Metadata:
+      aws:cdk:path: S3TablesStack/TableBucketProvider/framework-onEvent/Resource
+      aws:asset:path: asset.07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57
+      aws:asset:is-bundled: false
+      aws:asset:property: Code
+  GenomicsTableBucketE3D503E2:
+    Type: Custom::AWS
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+          - AWS679f53fac002430cb0da5b7982bd22872D164C4C
+          - Arn
+      Create:
+        Fn::Join:
+          - ""
+          - - '{"action":"invoke","service":"Lambda","parameters":{"FunctionName":"'
+            - Ref: S3TableBucketLambdaCE26FBBC
+            - '","Payload":"{\"RequestType\":\"Create\",\"ResourceProperties\":{\"BucketName\":\"'
+            - Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+            - \",\"Namespaces\":[\"variant_analytics\"]}}"},"physicalResourceId":{"id":"GenomicsTableBucket"}}
+      InstallLatestAwsSdk: false
+    DependsOn:
+      - GenomicsTableBucketCustomResourcePolicy6F8CD663
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Metadata:
+      aws:cdk:path: S3TablesStack/GenomicsTableBucket/Resource/Default
+  GenomicsTableBucketCustomResourcePolicy6F8CD663:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource: "*"
+        Version: "2012-10-17"
+      PolicyName: GenomicsTableBucketCustomResourcePolicy6F8CD663
+      Roles:
+        - Ref: AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2
+    Metadata:
+      aws:cdk:path: S3TablesStack/GenomicsTableBucket/CustomResourcePolicy/Resource
+  AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+        Version: "2012-10-17"
+      ManagedPolicyArns:
+        - Fn::Join:
+            - ""
+            - - "arn:"
+              - Ref: AWS::Partition
+              - :iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    Metadata:
+      aws:cdk:path: S3TablesStack/AWS679f53fac002430cb0da5b7982bd2287/ServiceRole/Resource
+  AWS679f53fac002430cb0da5b7982bd22872D164C4C:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}bc8ef58951f4c88e641dd23090e9d2e2e61c7530a07960e767522941e959b625.zip
+      Handler: index.handler
+      Role:
+        Fn::GetAtt:
+          - AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2
+          - Arn
+      Runtime: nodejs22.x
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      Timeout: 120
+    DependsOn:
+      - AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2
+    Metadata:
+      aws:cdk:path: S3TablesStack/AWS679f53fac002430cb0da5b7982bd2287/Resource
+      aws:asset:path: asset.bc8ef58951f4c88e641dd23090e9d2e2e61c7530a07960e767522941e959b625
+      aws:asset:is-bundled: false
+      aws:asset:property: Code
+  PyIcebergLambdaLayerA7CA140A:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      # The layer ships compiled native extensions (pydantic_core, pyroaring,
+      # mmh3) built for the cpython-311 ABI. Declaring only python3.11 prevents
+      # attaching it to an incompatible runtime. Rebuild via build-assets.sh if
+      # this needs to change.
+      CompatibleRuntimes:
+        - python3.11
+      Content:
+        S3Bucket:
+          Ref: PyIcebergLayerS3Bucket
+        S3Key:
+          Ref: PyIcebergLayerS3Key
+      Description: PyIceberg and dependencies for S3 Tables operations
+      LayerName:
+        Fn::Sub: ${ResourcePrefix}-pyiceberg-layer
+    Metadata:
+      aws:cdk:path: S3TablesStack/PyIcebergLambdaLayer/Resource
+    Condition: CreateTables
+  CreateTableLambdaRoleBE0F6B06:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+        Version: "2012-10-17"
+      ManagedPolicyArns:
+        - Fn::Join:
+            - ""
+            - - "arn:"
+              - Ref: AWS::Partition
+              - :iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyDocument:
+            Statement:
+              # See S3TablesIntegrationLambdaRole: required when the account has
+              # Glue Data Catalog encryption at rest enabled.
+              - Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Effect: Allow
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      Fn::Sub: glue.${AWS::Region}.amazonaws.com
+              - Action:
+                  - glue:CreateTable
+                  - glue:DeleteTable
+                  - glue:GetCatalog
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:UpdateTable
+                Effect: Allow
+                Resource:
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}/*
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}/*/*
+              - Action:
+                  - lakeformation:GetDataAccess
+                  - lakeformation:GrantPermissions
+                  - lakeformation:ListPermissions
+                  - lakeformation:RevokePermissions
+                Effect: Allow
+                Resource: "*"
+              - Action:
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:PutObject
+                Effect: Allow
+                Resource:
+                  - Fn::Sub: arn:aws:s3:::${ResourcePrefix}-*
+                  - Fn::Sub: arn:aws:s3:::${ResourcePrefix}-*/*
+              - Action:
+                  - s3tables:CreateTable
+                  - s3tables:DeleteTable
+                  - s3tables:GetTable
+                  - s3tables:GetTableBucket
+                  - s3tables:GetNamespace
+                  - s3tables:ListTables
+                  - s3tables:ListNamespaces
+                  - s3tables:UpdateTableMetadataLocation
+                  - s3tables:GetTableMetadataLocation
+                  - s3tables:GetTableData
+                  - s3tables:PutTableData
+                Effect: Allow
+                Resource:
+                  - Fn::Sub: arn:aws:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/*
+            Version: "2012-10-17"
+          PolicyName: GlueDataCatalogAccess
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-create-table-lambda-role-${AWS::Region}
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateTableLambdaRole/Resource
+    Condition: CreateTables
+  CreateS3TablesLambda26B00A6D:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        ZipFile: |
+          
+          import boto3
+          import json
+          import logging
+          import os
+          from pyiceberg.catalog import load_catalog
+          from pyiceberg.schema import Schema
+          from pyiceberg.types import (
+              NestedField, StringType, LongType, DoubleType,
+              BooleanType, MapType
+          )
+          from pyiceberg.partitioning import PartitionSpec, PartitionField
+          from pyiceberg.transforms import BucketTransform, IdentityTransform
+          from pyiceberg.table.sorting import SortOrder, SortField
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+
+              request_type = event['RequestType']
+
+              account_id = os.environ['AWS_ACCOUNT_ID']
+              region = os.environ['AWS_REGION_NAME']
+              bucket_name = os.environ['TABLE_BUCKET_NAME']
+
+              response_data = {}
+
+              try:
+                  if request_type == 'Create':
+                      # Load S3 Tables catalog
+                      catalog = load_catalog(
+                          "s3tablescatalog",
+                          **{
+                              "type": "rest",
+                              "warehouse": f"arn:aws:s3tables:{region}:{account_id}:bucket/{bucket_name}",
+                              "uri": f"https://s3tables.{region}.amazonaws.com/iceberg",
+                              "rest.sigv4-enabled": "true",
+                              "rest.signing-name": "s3tables",
+                              "rest.signing-region": region
+                          }
+                      )
+
+                      namespace = "variant_analytics"
+
+                      # ============================================
+                      # Table 1: genomic_variants (VEP Annotated)
+                      # ============================================
+                      table_name = "genomic_variants"
+
+                      # Define schema (Schema 3: Fully Denormalized)
+                      #
+                      # Field 1 is sample_name (String), NOT a sample_id UUID.
+                      # The loader emits one row per (sample, variant), and the
+                      # workshop's subpopulation queries filter on
+                      # `sample_name LIKE 'NA12%'`. A UUID cannot support that:
+                      # it was generated once per input FILE, so the sample name
+                      # was recorded nowhere in the table.
+                      # Keep in sync with scripts/s3tables_loader.py.
+                      schema = Schema(
+                          NestedField(1, "sample_name", StringType(), required=True),
+                          NestedField(2, "chrom", StringType(), required=True),
+                          NestedField(3, "pos", LongType(), required=True),
+                          NestedField(4, "ref", StringType(), required=True),
+                          NestedField(5, "alt", StringType(), required=True),
+                          NestedField(6, "qual", DoubleType(), required=False),
+                          NestedField(7, "filter", StringType(), required=False),
+                          NestedField(8, "genotype", StringType(), required=False),
+                          NestedField(9, "info", MapType(key_id=100, key_type=StringType(), value_id=101, value_type=StringType()), required=False),
+                          NestedField(10, "attributes", MapType(key_id=102, key_type=StringType(), value_id=103, value_type=StringType()), required=False),
+                          NestedField(11, "is_reference_block", BooleanType(), required=False)
+                      )
+
+                      # Define partitioning: 128 buckets on sample_name (field 1).
+                      # Bucketing on the sample keeps one sample's rows co-located,
+                      # which is what the per-sample and subpopulation queries scan.
+                      partition_spec = PartitionSpec(
+                          PartitionField(source_id=1, field_id=1000, transform=BucketTransform(128), name="sample_bucket")
+                      )
+
+                      # Define sorting
+                      sort_order = SortOrder(
+                          SortField(source_id=2, transform=IdentityTransform(), direction="asc"),
+                          SortField(source_id=3, transform=IdentityTransform(), direction="asc")
+                      )
+
+                      # Check if table exists
+                      table_identifier = f"{namespace}.{table_name}"
+                      if catalog.table_exists(table_identifier):
+                          logger.info(f"Table {table_identifier} already exists")
+                          response_data['GenomicVariantsStatus'] = 'AlreadyExists'
+                      else:
+                          # Create table
+                          logger.info(f"Creating table {table_identifier}")
+                          table = catalog.create_table(
+                              identifier=table_identifier,
+                              schema=schema,
+                              partition_spec=partition_spec,
+                              sort_order=sort_order,
+                              properties={"format-version": "2"}
+                          )
+                          logger.info(f"Successfully created table {table_identifier}")
+                          response_data['GenomicVariantsStatus'] = 'Created'
+
+                      # ============================================
+                      # Table 2: clinvar_variants (ClinVar Reference)
+                      # ============================================
+                      clinvar_table_name = "clinvar_variants"
+
+                      # Define ClinVar schema
+                      clinvar_schema = Schema(
+                          NestedField(1, "chrom", StringType(), required=True),
+                          NestedField(2, "pos", LongType(), required=True),
+                          NestedField(3, "ref", StringType(), required=True),
+                          NestedField(4, "alt", StringType(), required=True),
+                          NestedField(5, "variation_id", StringType(), required=False),
+                          NestedField(6, "clnsig", StringType(), required=False),
+                          NestedField(7, "clndn", StringType(), required=False),
+                          NestedField(8, "clnrevstat", StringType(), required=False),
+                          NestedField(9, "gene_symbol", StringType(), required=False),
+                          NestedField(10, "af_exac", DoubleType(), required=False),
+                          NestedField(11, "af_tgp", DoubleType(), required=False)
+                      )
+
+                      # Define ClinVar partitioning by chromosome
+                      clinvar_partition_spec = PartitionSpec(
+                          PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="chrom")
+                      )
+
+                      # Define ClinVar sorting
+                      clinvar_sort_order = SortOrder(
+                          SortField(source_id=1, transform=IdentityTransform(), direction="asc"),
+                          SortField(source_id=2, transform=IdentityTransform(), direction="asc")
+                      )
+
+                      # Check if ClinVar table exists
+                      clinvar_table_identifier = f"{namespace}.{clinvar_table_name}"
+                      if catalog.table_exists(clinvar_table_identifier):
+                          logger.info(f"Table {clinvar_table_identifier} already exists")
+                          response_data['ClinvarVariantsStatus'] = 'AlreadyExists'
+                      else:
+                          # Create ClinVar table
+                          logger.info(f"Creating table {clinvar_table_identifier}")
+                          clinvar_table = catalog.create_table(
+                              identifier=clinvar_table_identifier,
+                              schema=clinvar_schema,
+                              partition_spec=clinvar_partition_spec,
+                              sort_order=clinvar_sort_order,
+                              properties={"format-version": "2"}
+                          )
+                          logger.info(f"Successfully created table {clinvar_table_identifier}")
+                          response_data['ClinvarVariantsStatus'] = 'Created'
+
+                      response_data['TableName'] = table_name
+                      response_data['ClinvarTableName'] = clinvar_table_name
+                      response_data['Namespace'] = namespace
+
+                      return {
+                          'PhysicalResourceId': f"{namespace}.tables",
+                          'Data': response_data
+                      }
+
+                  elif request_type in ['Update', 'Delete']:
+                      return {'PhysicalResourceId': 'GenomicVariantsTable'}
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}", exc_info=True)
+                  raise
+      Environment:
+        Variables:
+          TABLE_BUCKET_NAME:
+            Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+          AWS_ACCOUNT_ID:
+            Ref: AWS::AccountId
+          AWS_REGION_NAME:
+            Ref: AWS::Region
+      FunctionName:
+        Fn::Sub: ${ResourcePrefix}-create-s3-tables
+      Handler: index.handler
+      Layers:
+        - Ref: PyIcebergLambdaLayerA7CA140A
+      MemorySize: 1024
+      Role:
+        Fn::GetAtt:
+          - CreateTableLambdaRoleBE0F6B06
+          - Arn
+      # Must match the PyIceberg layer's compiled native extensions
+      # (pydantic_core / pyroaring are built for cpython-311). A python3.12
+      # runtime cannot load cpython-311 .so files and fails at import with
+      # "No module named 'pydantic_core._pydantic_core'", leaving the Iceberg
+      # tables uncreated. Keep this aligned with scripts/build-assets.sh.
+      Runtime: python3.11
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      Timeout: 900
+    DependsOn:
+      - CreateTableLambdaRoleBE0F6B06
+      - GenomicsTableBucketCustomResourcePolicy6F8CD663
+      - GenomicsTableBucketE3D503E2
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateS3TablesLambda/Resource
+    Condition: CreateTables
+  CreateTablesProviderframeworkonEventServiceRole92A491FE:
+    Type: AWS::IAM::Role
+    Condition: CreateTables
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+        Version: "2012-10-17"
+      ManagedPolicyArns:
+        - Fn::Join:
+            - ""
+            - - "arn:"
+              - Ref: AWS::Partition
+              - :iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateTablesProvider/framework-onEvent/ServiceRole/Resource
+  CreateTablesProviderframeworkonEventServiceRoleDefaultPolicyDCFC4997:
+    Type: AWS::IAM::Policy
+    Condition: CreateTables
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource:
+              - Fn::GetAtt:
+                  - CreateS3TablesLambda26B00A6D
+                  - Arn
+              - Fn::Join:
+                  - ""
+                  - - Fn::GetAtt:
+                        - CreateS3TablesLambda26B00A6D
+                        - Arn
+                    - :*
+          - Action: lambda:GetFunction
+            Effect: Allow
+            Resource:
+              Fn::GetAtt:
+                - CreateS3TablesLambda26B00A6D
+                - Arn
+        Version: "2012-10-17"
+      PolicyName: CreateTablesProviderframeworkonEventServiceRoleDefaultPolicyDCFC4997
+      Roles:
+        - Ref: CreateTablesProviderframeworkonEventServiceRole92A491FE
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateTablesProvider/framework-onEvent/ServiceRole/DefaultPolicy/Resource
+  CreateTablesProviderframeworkonEventB9A71C4E:
+    Type: AWS::Lambda::Function
+    Condition: CreateTables
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57.zip
+      Description: AWS CDK resource provider framework - onEvent (S3TablesStack/CreateTablesProvider)
+      Environment:
+        Variables:
+          USER_ON_EVENT_FUNCTION_ARN:
+            Fn::GetAtt:
+              - CreateS3TablesLambda26B00A6D
+              - Arn
+      Handler: framework.onEvent
+      LoggingConfig:
+        ApplicationLogLevel: FATAL
+        LogFormat: JSON
+      Role:
+        Fn::GetAtt:
+          - CreateTablesProviderframeworkonEventServiceRole92A491FE
+          - Arn
+      Runtime: nodejs22.x
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+      Timeout: 900
+    DependsOn:
+      - CreateTablesProviderframeworkonEventServiceRoleDefaultPolicyDCFC4997
+      - CreateTablesProviderframeworkonEventServiceRole92A491FE
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateTablesProvider/framework-onEvent/Resource
+      aws:asset:path: asset.07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57
+      aws:asset:is-bundled: false
+      aws:asset:property: Code
+  CreateGenomicVariantsTableA59F72E0:
+    Type: Custom::AWS
+    Condition: CreateTables
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+          - AWS679f53fac002430cb0da5b7982bd22872D164C4C
+          - Arn
+      Create:
+        Fn::Join:
+          - ""
+          - - '{"action":"invoke","service":"Lambda","parameters":{"FunctionName":"'
+            - Ref: CreateS3TablesLambda26B00A6D
+            - '","Payload":"{\"RequestType\":\"Create\"}"},"physicalResourceId":{"id":"GenomicVariantsTable"}}'
+      InstallLatestAwsSdk: false
+    DependsOn:
+      - CreateGenomicVariantsTableCustomResourcePolicy5754A600
+      - GenomicsTableBucketCustomResourcePolicy6F8CD663
+      - GenomicsTableBucketE3D503E2
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateGenomicVariantsTable/Resource/Default
+  CreateGenomicVariantsTableCustomResourcePolicy5754A600:
+    Type: AWS::IAM::Policy
+    Condition: CreateTables
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource: "*"
+        Version: "2012-10-17"
+      PolicyName: CreateGenomicVariantsTableCustomResourcePolicy5754A600
+      Roles:
+        - Ref: AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2
+    DependsOn:
+      - GenomicsTableBucketCustomResourcePolicy6F8CD663
+      - GenomicsTableBucketE3D503E2
+    Metadata:
+      aws:cdk:path: S3TablesStack/CreateGenomicVariantsTable/CustomResourcePolicy/Resource
+  DataLoadingCodeBuildRole:
+    Type: AWS::IAM::Role
+    Condition: LoadData
+    Properties:
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-data-loader-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DataLoadingPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - Fn::Sub: arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*
+              # Must track VEP_OUTPUT_BUCKET above: granting only the default name
+              # while the loader reads an overridden bucket is AccessDenied on
+              # list_objects_v2, which find_annotated_vcf() swallows into "No
+              # annotated VCF found" -- an empty genomic_variants table rather
+              # than an error.
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  Fn::If:
+                    - HasVepOutputBucket
+                    - - Fn::Sub: arn:aws:s3:::${VepOutputBucket}
+                      - Fn::Sub: arn:aws:s3:::${VepOutputBucket}/*
+                    - - Fn::Sub: arn:aws:s3:::omics-output-${AWS::Region}-${AWS::AccountId}
+                      - Fn::Sub: arn:aws:s3:::omics-output-${AWS::Region}-${AWS::AccountId}/*
+              # Glue Data Catalog encryption at rest (SSE-KMS) makes every Glue
+              # call go through a customer-managed key; without this the account
+              # that has it enabled gets GlueEncryptionException / kms:Decrypt
+              # AccessDenied. Scoped with kms:ViaService so it grants nothing
+              # outside Glue. See S3TablesIntegrationLambdaRole for the full note.
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      Fn::Sub: glue.${AWS::Region}.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - glue:GetCatalog
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:UpdateTable
+                Resource:
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}/*
+                  - Fn::Sub: arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/s3tablescatalog/genomics-tables${TableBucketSuffix}-${AWS::AccountId}/*/*
+              - Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - s3tables:GetTableBucket
+                  - s3tables:GetTable
+                  - s3tables:GetNamespace
+                  - s3tables:ListTables
+                  - s3tables:ListNamespaces
+                  - s3tables:GetTableMetadataLocation
+                  - s3tables:PutTableData
+                  - s3tables:GetTableData
+                  - s3tables:UpdateTableMetadataLocation
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - Fn::If:
+                      - HasAssetsBucket
+                      - Fn::Sub: arn:aws:s3:::${AssetsBucketName}
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - HasAssetsBucket
+                      - Fn::Sub: arn:aws:s3:::${AssetsBucketName}/*
+                      - Ref: AWS::NoValue
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  DataLoadingCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: LoadData
+    DependsOn:
+      - CreateGenomicVariantsTableA59F72E0
+    Properties:
+      Name:
+        Fn::Sub: ${ResourcePrefix}-data-loader
+      Description: Load VCF and ClinVar data into S3 Tables
+      ServiceRole:
+        Fn::GetAtt:
+          - DataLoadingCodeBuildRole
+          - Arn
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: AWS_ACCOUNT_ID
+            Value:
+              Ref: AWS::AccountId
+          - Name: AWS_REGION_NAME
+            Value:
+              Ref: AWS::Region
+          - Name: TABLE_BUCKET_NAME
+            Value:
+              Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+          - Name: VEP_OUTPUT_BUCKET
+            Value:
+              Fn::If:
+                - HasVepOutputBucket
+                - Ref: VepOutputBucket
+                - Fn::Sub: omics-output-${AWS::Region}-${AWS::AccountId}
+          - Name: ASSETS_BUCKET_NAME
+            Value:
+              Ref: AssetsBucketName
+          - Name: ASSETS_BUCKET_PREFIX
+            Value:
+              Ref: AssetsBucketPrefix
+          # Bare '22', no 'chr' prefix. The loader normalises both sides, but the
+          # 1000 Genomes GRCh38 release, ClinVar, and the Ensembl VEP cache all
+          # use bare contig names, so this matches the data as shipped.
+          - Name: SUBSET_CHROMOSOME
+            Value: "22"
+          # Subpopulation prefix -> 65 of the 2,504 samples. This is what makes
+          # the allele-frequency narrative tractable; empty would load all 2,504.
+          - Name: SAMPLE_FILTER
+            Value: "NA12"
+          - Name: CLINVAR_KEY
+            Value: "clinvar_chr22.vcf.gz"
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                python: 3.11
+              commands:
+                # There is no "s3" extra in pyiceberg (it offers "s3fs"); pip only
+                # WARNs on unknown extras, so the typo installed fine but bought
+                # nothing. rest-sigv4 is the one this loader needs -- it signs the
+                # S3 Tables REST catalog. pyiceberg-core implements the bucket(128)
+                # partition write.
+                - pip install "pyiceberg[glue,rest-sigv4,pyiceberg-core]" pandas pyarrow boto3 pysam
+            build:
+              commands:
+                - python3 /tmp/load_data.py
+            pre_build:
+              commands:
+                - |
+                  cat > /tmp/load_data.py << 'PYEOF'
+                  # >>> BEGIN GENERATED from scripts/s3tables_loader.py -- do not edit <<<
+                  #!/usr/bin/env python3
+                  """Load VEP-annotated VCF + ClinVar into Amazon S3 Tables (Apache Iceberg).
+
+                  SINGLE SOURCE OF TRUTH for the schemas and the VCF parsing. Three things consume
+                  this module, and they used to be three hand-maintained copies that had silently
+                  drifted apart:
+
+                    1. the loader CodeBuild project in static/cfn/s3tables-cfn-template.yaml
+                       (embedded by scripts/sync_loader_into_cfn.py --write)
+                    2. scripts/verify_s3tables.py  (pre-deploy verification against real S3 Tables)
+                    3. scripts/test_loader.py      (offline unit tests, no AWS needed)
+
+                  Run `scripts/sync_loader_into_cfn.py --check` in CI to prove copy 1 has not
+                  drifted from this file.
+
+                  Design decisions this implements (see TASK3-loader-schema-design.md):
+
+                    D1  `sample_name` String replaces the `sample_id` UUID, and the bucket
+                        partition is computed from it. The UUID was generated once per *file*, so
+                        the sample name existed nowhere in the table and the workshop's
+                        `sample_name LIKE 'NA12%'` subpopulation filter was impossible.
+                    D2  One row per (sample, variant), not per variant. The old loader read
+                        fields[9] only -- i.e. the first sample of a multi-sample VCF and silently
+                        dropped the other 64. Rows with no ALT allele are skipped, which is what
+                        keeps the row count workable (3.3 rows/variant instead of 65).
+                    D3  Contig normalisation is applied to BOTH sides, and the ClinVar subset
+                        filter compares normalised values. Asymmetry here yields a 4-key JOIN of
+                        exactly 0 rows, which looks like "no clinically relevant variants" rather
+                        than like a bug.
+                    D5  Input is assumed biallelic (one ALT per row) and that is asserted, not
+                        hoped for. `alt` is a scalar string, so a multi-allelic record would store
+                        alt="A,T" and could never match ClinVar's one-allele-per-row layout.
+                        scripts/make_chr22_data.sh does the splitting upstream.
+                    D6  ClinVar GENEINFO lists every overlapping gene ("ARVCF:421|COMT:1312"); we
+                        keep the first symbol, so `gene_symbol` can legitimately differ from VEP's
+                        transcript-based SYMBOL. Both are correct -- see clinvar_gene_symbol().
+                  """
+                  import gzip
+                  import os
+
+                  from pyiceberg.schema import Schema
+                  from pyiceberg.types import (
+                      NestedField, StringType, LongType, DoubleType, BooleanType, MapType,
+                  )
+                  from pyiceberg.partitioning import PartitionSpec, PartitionField
+                  from pyiceberg.transforms import BucketTransform, IdentityTransform
+                  from pyiceberg.table.sorting import SortOrder, SortField
+
+                  NAMESPACE = "variant_analytics"
+                  GENOMIC_TABLE = "genomic_variants"
+                  CLINVAR_TABLE = "clinvar_variants"
+
+                  # ---------------------------------------------------------------------------
+                  # Schemas
+                  # ---------------------------------------------------------------------------
+
+
+                  def genomic_schema():
+                      """Schema 3 (fully denormalized), one row per (sample, variant).
+
+                      Field 1 is `sample_name` rather than a `sample_id` UUID (D1). It is the
+                      partition source below, and `LIKE 'NA12%'` on it is the whole subpopulation
+                      narrative.
+                      """
+                      return Schema(
+                          NestedField(1, "sample_name", StringType(), required=True),
+                          NestedField(2, "chrom", StringType(), required=True),
+                          NestedField(3, "pos", LongType(), required=True),
+                          NestedField(4, "ref", StringType(), required=True),
+                          NestedField(5, "alt", StringType(), required=True),
+                          NestedField(6, "qual", DoubleType(), required=False),
+                          NestedField(7, "filter", StringType(), required=False),
+                          NestedField(8, "genotype", StringType(), required=False),
+                          NestedField(9, "info", MapType(key_id=100, key_type=StringType(),
+                                                         value_id=101, value_type=StringType()),
+                                      required=False),
+                          NestedField(10, "attributes", MapType(key_id=102, key_type=StringType(),
+                                                                value_id=103, value_type=StringType()),
+                                      required=False),
+                          NestedField(11, "is_reference_block", BooleanType(), required=False),
+                      )
+
+
+                  def genomic_partition_spec():
+                      # Bucket on sample_name (D1). Name and bucket count are unchanged from the
+                      # original so the workshop content describing "128 buckets" stays accurate.
+                      return PartitionSpec(
+                          PartitionField(source_id=1, field_id=1000,
+                                         transform=BucketTransform(128), name="sample_bucket")
+                      )
+
+
+                  def genomic_sort_order():
+                      return SortOrder(
+                          SortField(source_id=2, transform=IdentityTransform(), direction="asc"),
+                          SortField(source_id=3, transform=IdentityTransform(), direction="asc"),
+                      )
+
+
+                  def clinvar_schema():
+                      """Unchanged from the original -- ClinVar is already one row per allele."""
+                      return Schema(
+                          NestedField(1, "chrom", StringType(), required=True),
+                          NestedField(2, "pos", LongType(), required=True),
+                          NestedField(3, "ref", StringType(), required=True),
+                          NestedField(4, "alt", StringType(), required=True),
+                          NestedField(5, "variation_id", StringType(), required=False),
+                          NestedField(6, "clnsig", StringType(), required=False),
+                          NestedField(7, "clndn", StringType(), required=False),
+                          NestedField(8, "clnrevstat", StringType(), required=False),
+                          NestedField(9, "gene_symbol", StringType(), required=False),
+                          NestedField(10, "af_exac", DoubleType(), required=False),
+                          NestedField(11, "af_tgp", DoubleType(), required=False),
+                      )
+
+
+                  def clinvar_partition_spec():
+                      return PartitionSpec(
+                          PartitionField(source_id=1, field_id=1000,
+                                         transform=IdentityTransform(), name="chrom")
+                      )
+
+
+                  def clinvar_sort_order():
+                      return SortOrder(
+                          SortField(source_id=1, transform=IdentityTransform(), direction="asc"),
+                          SortField(source_id=2, transform=IdentityTransform(), direction="asc"),
+                      )
+
+
+                  # ---------------------------------------------------------------------------
+                  # Parsing helpers
+                  # ---------------------------------------------------------------------------
+
+
+                  def norm_chrom(c):
+                      """Strip a 'chr' prefix. Applied to BOTH tables and to the subset filter (D3).
+
+                      The Ensembl VEP cache and the 1000 Genomes GRCh38 release both use bare '22',
+                      and so does ClinVar. This is a defensive normaliser, but it must be the SAME
+                      one on both sides: if the genomic table stores 'chr22' and ClinVar stores
+                      '22', the 4-key JOIN returns 0 rows and nothing reports an error.
+                      """
+                      return c[3:] if c.startswith("chr") else c
+
+
+                  def parse_info(info_str):
+                      """VCF INFO -> dict. Valueless flags map to 'true' (map values are strings)."""
+                      info = {}
+                      for item in info_str.split(";"):
+                          if not item:
+                              continue
+                          if "=" in item:
+                              k, v = item.split("=", 1)
+                              info[k] = v
+                          else:
+                              info[item] = "true"
+                      return info
+
+
+                  def annotate_csq(info):
+                      """Flatten VEP's first CSQ block into info['gene'/'consequence'/'impact'].
+
+                      Depends on VEP running with --symbol: the CSQ Format is
+                      Allele|Consequence|IMPACT|SYMBOL|..., so index 3 is the gene symbol. Without
+                      --symbol the field is absent, every `gene` is empty, and the gene/Top-genes/
+                      JOIN queries in the workshop content all return nothing useful.
+                      """
+                      if "CSQ" not in info:
+                          return
+                      csq = info["CSQ"].split(",")[0].split("|")
+                      if len(csq) > 3:
+                          info["consequence"] = csq[1]
+                          info["impact"] = csq[2]
+                          info["gene"] = csq[3]
+
+
+                  def is_called(gt):
+                      """True if this genotype carries at least one ALT allele.
+
+                      Treats '.' as "not an ALT", which is what makes multi-allelic splitting safe
+                      (D5). After `bcftools norm -m-any --multi-overlaps .`, a compound
+                      heterozygote 1|2 becomes 1|. on one row and .|1 on the other:
+
+                          '1|.' -> True   carries THIS row's ALT; the other side is masked
+                          '0|.' -> False  does not carry it
+                          '.|.' -> False  fully masked
+                          '0/0' -> False  homozygous reference
+
+                      Dropping the False cases is also the size control: 3.3 rows per variant
+                      instead of one row per sample per variant.
+                      """
+                      if not gt or gt in (".", "./.", ".|."):
+                          return False
+                      return any(a not in ("0", ".") for a in gt.replace("|", "/").split("/"))
+
+
+                  def clinvar_gene_symbol(info):
+                      """First symbol from ClinVar GENEINFO (D6).
+
+                      GENEINFO lists every gene overlapping the locus, pipe-separated:
+                      'ARVCF:421|COMT:1312'. We keep the first. That means `gene_symbol` can differ
+                      from VEP's SYMBOL for the same variant (VEP picks by affected transcript)
+                      without either being wrong -- the workshop content calls this out rather than
+                      hiding it.
+                      """
+                      raw = info.get("GENEINFO")
+                      if not raw:
+                          return None
+                      return raw.split("|")[0].split(":")[0]
+
+
+                  def parse_genomic_vcf(path, sample_filter=None, max_records=None,
+                                        skip_non_carriers=True):
+                      """Multi-sample annotated VCF -> Schema 3 records, one per (sample, variant).
+
+                      sample_filter: keep only samples whose name starts with this prefix
+                                     ('NA12' -> 65 of the 2,504 1000 Genomes samples). None = all.
+                      Returns (records, stats).
+                      """
+                      records = []
+                      samples = []
+                      keep_idx = []
+                      n_variants = 0
+                      n_multiallelic = 0
+
+                      with gzip.open(path, "rt", errors="replace") as f:
+                          for line in f:
+                              if line.startswith("##"):
+                                  continue
+                              if line.startswith("#CHROM"):
+                                  samples = line.rstrip("\n").split("\t")[9:]
+                                  keep_idx = [
+                                      i for i, s in enumerate(samples)
+                                      if sample_filter is None or s.startswith(sample_filter)
+                                  ]
+                                  continue
+
+                              fl = line.rstrip("\n").split("\t")
+                              if len(fl) < 8:
+                                  continue
+                              chrom, pos, vid, ref, alt, qual, filt, info_str = fl[:8]
+
+                              # D5: must already be split. Count rather than raise here so the
+                              # caller can report the total instead of dying on the first one.
+                              if "," in alt:
+                                  n_multiallelic += 1
+
+                              info = parse_info(info_str)
+                              annotate_csq(info)
+
+                              base = {
+                                  "chrom": norm_chrom(chrom),
+                                  "pos": int(pos),
+                                  "ref": ref,
+                                  "alt": alt,
+                                  "qual": float(qual) if qual != "." else None,
+                                  "filter": filt if filt != "." else None,
+                                  "info": info,
+                                  # gVCF reference blocks carry END. The original hardcoded False.
+                                  "is_reference_block": "END" in info,
+                              }
+                              attributes = {"variant_id": vid} if vid and vid != "." else {}
+
+                              n_variants += 1
+                              for i in keep_idx:
+                                  if 9 + i >= len(fl):
+                                      continue
+                                  gt = fl[9 + i].split(":")[0]
+                                  if skip_non_carriers and not is_called(gt):
+                                      continue
+                                  rec = dict(base)
+                                  rec["sample_name"] = samples[i]
+                                  rec["genotype"] = gt
+                                  rec["attributes"] = dict(attributes)
+                                  records.append(rec)
+
+                              if max_records and len(records) >= max_records:
+                                  break
+
+                      stats = {
+                          "samples_in_file": len(samples),
+                          "samples_kept": len(keep_idx),
+                          "variants": n_variants,
+                          "records": len(records),
+                          "multiallelic": n_multiallelic,
+                      }
+                      return records, stats
+
+
+                  def parse_clinvar_vcf(path, subset_chromosome=None, max_records=None):
+                      """ClinVar VCF -> clinvar_variants records.
+
+                      subset_chromosome is compared AFTER normalising both sides (D3), so passing
+                      either '22' or 'chr22' works.
+                      """
+                      records = []
+                      want = norm_chrom(subset_chromosome) if subset_chromosome else None
+
+                      with gzip.open(path, "rt", errors="replace") as f:
+                          for line in f:
+                              if line.startswith("#"):
+                                  continue
+                              fl = line.rstrip("\n").split("\t")
+                              if len(fl) < 8:
+                                  continue
+                              chrom, pos, vid, ref, alt, qual, filt, info_str = fl[:8]
+
+                              chrom = norm_chrom(chrom)
+                              if want and chrom != want:
+                                  continue
+
+                              info = parse_info(info_str)
+                              records.append({
+                                  "chrom": chrom,
+                                  "pos": int(pos),
+                                  "ref": ref,
+                                  "alt": alt,
+                                  "variation_id": vid,
+                                  "clnsig": info.get("CLNSIG", ""),
+                                  "clndn": info.get("CLNDN", ""),
+                                  "clnrevstat": info.get("CLNREVSTAT", ""),
+                                  "gene_symbol": clinvar_gene_symbol(info),
+                                  "af_exac": float(info["AF_EXAC"]) if "AF_EXAC" in info else None,
+                                  "af_tgp": float(info["AF_TGP"]) if "AF_TGP" in info else None,
+                              })
+
+                              if max_records and len(records) >= max_records:
+                                  break
+
+                      return records
+
+
+                  # ---------------------------------------------------------------------------
+                  # S3 Tables catalog
+                  # ---------------------------------------------------------------------------
+
+
+                  def s3tables_catalog(account_id, region, bucket_name=None, warehouse_arn=None):
+                      from pyiceberg.catalog import load_catalog
+                      arn = warehouse_arn or f"arn:aws:s3tables:{region}:{account_id}:bucket/{bucket_name}"
+                      return load_catalog("s3tablescatalog", **{
+                          "type": "rest",
+                          "warehouse": arn,
+                          "uri": f"https://s3tables.{region}.amazonaws.com/iceberg",
+                          "rest.sigv4-enabled": "true",
+                          "rest.signing-name": "s3tables",
+                          "rest.signing-region": region,
+                      })
+
+
+                  def write_records(table, records, batch_size=50000):
+                      """Replace the table contents with `records`, in batches.
+
+                      Every invocation of this loader re-reads the whole input (the newest
+                      annotated VCF plus the full ClinVar subset) and so produces the complete
+                      dataset, not a delta. Appending was therefore wrong twice over:
+
+                        * The loader does not run only once. An EventBridge rule re-triggers it on
+                          every HealthOmics "Run Status Change -> COMPLETED", which is what lets
+                          the two stacks deploy in either order. Observed live: a second VEP run
+                          doubled both tables (47,919 -> 95,838 and 96,640 -> 193,280 rows), so
+                          every count, frequency and JOIN in the workshop silently became wrong
+                          while still looking plausible.
+                        * Participants are told they can re-run the loader if a step failed. With
+                          append that turns a retry into duplicated data instead of a fix.
+
+                      The first batch overwrites and the rest append, so a multi-batch load still
+                      ends up with exactly `records` and never holds one huge Arrow table.
+                      Iceberg makes the overwrite a new snapshot rather than a destructive edit --
+                      the previous data stays reachable by snapshot for time travel.
+                      """
+                      import pyarrow as pa
+                      arrow_schema = table.schema().as_arrow()
+                      total = 0
+                      for start in range(0, len(records), batch_size):
+                          batch = records[start:start + batch_size]
+                          arrow_batch = pa.Table.from_pylist(batch, schema=arrow_schema)
+                          if start == 0:
+                              table.overwrite(arrow_batch)
+                          else:
+                              table.append(arrow_batch)
+                          total += len(batch)
+                      return total
+
+
+                  # ---------------------------------------------------------------------------
+                  # CodeBuild entrypoint
+                  # ---------------------------------------------------------------------------
+
+
+                  def find_annotated_vcf(s3, vep_bucket):
+                      """Newest run's *.ann.vcf.gz under vep-annotation/runs/.
+
+                      Scans each run prefix for any *.ann.vcf.gz rather than assuming a
+                      publishDir layout, because the offline and database workflows nest the
+                      output differently.
+                      """
+                      run_prefix = "vep-annotation/runs/"
+                      try:
+                          response = s3.list_objects_v2(Bucket=vep_bucket, Prefix=run_prefix,
+                                                        Delimiter="/")
+                          if "CommonPrefixes" not in response:
+                              return None
+                          runs = [p["Prefix"][len(run_prefix):].rstrip("/")
+                                  for p in response["CommonPrefixes"]]
+                          runs = sorted([r for r in runs if r.isdigit()], key=int, reverse=True)
+                          paginator = s3.get_paginator("list_objects_v2")
+                          for run_id in runs:
+                              for page in paginator.paginate(Bucket=vep_bucket,
+                                                             Prefix=f"{run_prefix}{run_id}/"):
+                                  for obj in page.get("Contents", []):
+                                      if obj["Key"].endswith(".ann.vcf.gz"):
+                                          return obj["Key"]
+                      except Exception as e:
+                          print(f"Error finding VCF: {e}")
+                      return None
+
+
+                  def main():
+                      import boto3
+
+                      account_id = os.environ["AWS_ACCOUNT_ID"]
+                      region = os.environ["AWS_REGION_NAME"]
+                      bucket_name = os.environ["TABLE_BUCKET_NAME"]
+                      vep_bucket = os.environ["VEP_OUTPUT_BUCKET"]
+                      assets_bucket = os.environ.get("ASSETS_BUCKET_NAME", "")
+                      assets_prefix = os.environ.get("ASSETS_BUCKET_PREFIX", "assets/")
+                      clinvar_key_suffix = os.environ.get("CLINVAR_KEY", "clinvar_chr22.vcf.gz")
+                      subset_chromosome = os.environ.get("SUBSET_CHROMOSOME", "")
+                      sample_filter = os.environ.get("SAMPLE_FILTER", "") or None
+                      max_records = int(os.environ.get("MAX_RECORDS", "1000000"))
+                      max_clinvar = int(os.environ.get("MAX_CLINVAR_RECORDS", "200000"))
+
+                      print(f"Loading data into S3 Tables bucket: {bucket_name}")
+                      catalog = s3tables_catalog(account_id, region, bucket_name=bucket_name)
+                      s3 = boto3.client("s3")
+
+                      # --- genomic_variants ---------------------------------------------------
+                      vcf_key = find_annotated_vcf(s3, vep_bucket)
+                      if not vcf_key:
+                          print("No annotated VCF found, skipping genomic_variants load")
+                      else:
+                          print(f"Loading VCF from s3://{vep_bucket}/{vcf_key}")
+                          local = "/tmp/annotated.vcf.gz"
+                          s3.download_file(vep_bucket, vcf_key, local)
+
+                          records, stats = parse_genomic_vcf(
+                              local, sample_filter=sample_filter, max_records=max_records)
+                          print(f"  samples in file={stats['samples_in_file']} "
+                                f"kept={stats['samples_kept']} (filter={sample_filter!r})")
+                          print(f"  variants={stats['variants']} records={stats['records']}")
+
+                          # D5: refuse to load rather than write rows that can never JOIN.
+                          if stats["multiallelic"]:
+                              raise SystemExit(
+                                  f"ERROR: {stats['multiallelic']} multi-allelic record(s) in "
+                                  f"{vcf_key}. `alt` is a scalar column, so alt=\"A,T\" would "
+                                  f"never match ClinVar's one-allele-per-row layout. Split with "
+                                  f"`bcftools norm -m-any --multi-overlaps .` before annotating "
+                                  f"(scripts/make_chr22_data.sh does this)."
+                              )
+                          if not stats["samples_kept"]:
+                              raise SystemExit(
+                                  f"ERROR: no samples matched SAMPLE_FILTER={sample_filter!r}. "
+                                  f"genomic_variants would be empty and every downstream query "
+                                  f"would return 0 rows."
+                              )
+
+                          if records:
+                              table = catalog.load_table(f"{NAMESPACE}.{GENOMIC_TABLE}")
+                              n = write_records(table, records)
+                              print(f"Loaded {n} rows into {GENOMIC_TABLE}")
+
+                      # --- clinvar_variants ---------------------------------------------------
+                      if not assets_bucket:
+                          print("No assets bucket configured, skipping ClinVar load")
+                      else:
+                          clinvar_key = f"{assets_prefix}{clinvar_key_suffix}"
+                          print(f"Loading ClinVar from s3://{assets_bucket}/{clinvar_key}")
+                          local = "/tmp/clinvar.vcf.gz"
+                          try:
+                              s3.download_file(assets_bucket, clinvar_key, local)
+                          except Exception as e:
+                              print(f"Error downloading ClinVar VCF: {e}")
+                              return
+
+                          records = parse_clinvar_vcf(local, subset_chromosome=subset_chromosome,
+                                                      max_records=max_clinvar)
+                          print(f"  clinvar records (chrom={subset_chromosome!r}): {len(records)}")
+                          if records:
+                              table = catalog.load_table(f"{NAMESPACE}.{CLINVAR_TABLE}")
+                              n = write_records(table, records)
+                              print(f"Loaded {n} rows into {CLINVAR_TABLE}")
+
+                      print("Data loading complete!")
+
+
+                  if __name__ == "__main__":
+                      main()
+                  # >>> END GENERATED <<<
+                  PYEOF
+      Artifacts:
+        Type: NO_ARTIFACTS
+      TimeoutInMinutes: 30
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  TriggerDataLoadingLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: LoadData
+    Properties:
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-trigger-loader-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CodeBuildStartPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource:
+                  Fn::GetAtt:
+                    - DataLoadingCodeBuildProject
+                    - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  TriggerDataLoadingLambda:
+    Type: AWS::Lambda::Function
+    Condition: LoadData
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ResourcePrefix}-trigger-data-loading
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 600
+      Role:
+        Fn::GetAtt:
+          - TriggerDataLoadingLambdaRole
+          - Arn
+      Environment:
+        Variables:
+          CODEBUILD_PROJECT_NAME:
+            Ref: DataLoadingCodeBuildProject
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          import time
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+
+              request_type = event['RequestType']
+              project_name = os.environ['CODEBUILD_PROJECT_NAME']
+
+              codebuild = boto3.client('codebuild')
+
+              try:
+                  if request_type == 'Create':
+                      logger.info(f"Starting CodeBuild project: {project_name}")
+                      response = codebuild.start_build(projectName=project_name)
+                      build_id = response['build']['id']
+                      logger.info(f"Started build: {build_id}")
+
+                      # Wait for build to complete (up to 8 minutes)
+                      for i in range(48):
+                          time.sleep(10)
+                          builds = codebuild.batch_get_builds(ids=[build_id])
+                          status = builds['builds'][0]['buildStatus']
+                          logger.info(f"Build status: {status}")
+                          if status in ['SUCCEEDED', 'FAILED', 'STOPPED']:
+                              break
+
+                      return {
+                          'PhysicalResourceId': build_id,
+                          'Data': {'BuildId': build_id, 'Status': status}
+                      }
+
+                  elif request_type in ['Update', 'Delete']:
+                      return {'PhysicalResourceId': event.get('PhysicalResourceId', 'DataLoading')}
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  raise
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - TriggerDataLoadingLambdaRole
+      - DataLoadingCodeBuildProject
+  TriggerDataLoadingProviderRole:
+    Type: AWS::IAM::Role
+    Condition: LoadData
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: InvokeLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - Fn::GetAtt:
+                      - TriggerDataLoadingLambda
+                      - Arn
+                  - Fn::Sub:
+                      - "${LambdaArn}:*"
+                      - LambdaArn:
+                          Fn::GetAtt:
+                            - TriggerDataLoadingLambda
+                            - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  TriggerDataLoadingProvider:
+    Type: AWS::Lambda::Function
+    Condition: LoadData
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57.zip
+      Description: AWS CDK resource provider framework - onEvent (S3TablesStack/TriggerDataLoadingProvider)
+      Environment:
+        Variables:
+          USER_ON_EVENT_FUNCTION_ARN:
+            Fn::GetAtt:
+              - TriggerDataLoadingLambda
+              - Arn
+      Handler: framework.onEvent
+      Role:
+        Fn::GetAtt:
+          - TriggerDataLoadingProviderRole
+          - Arn
+      Runtime: nodejs22.x
+      Timeout: 900
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - TriggerDataLoadingProviderRole
+  TriggerDataLoading:
+    Type: Custom::AWS
+    Condition: LoadData
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+          - TriggerDataLoadingProvider
+          - Arn
+      Create:
+        Fn::Join:
+          - ""
+          - - '{"action":"invoke","service":"Lambda","parameters":{"FunctionName":"'
+            - Ref: TriggerDataLoadingLambda
+            - '","Payload":"{\"RequestType\":\"Create\"}"},"physicalResourceId":{"id":"TriggerDataLoading"}}'
+      InstallLatestAwsSdk: false
+    DependsOn:
+      - CreateGenomicVariantsTableA59F72E0
+      - DataLoadingCodeBuildProject
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+  S3TablesLakeFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-s3tables-lakeformation-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LakeFormationDataAccessPolicy
+            Effect: Allow
+            Principal:
+              Service: lakeformation.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:SetContext
+              - sts:SetSourceIdentity
+            Condition:
+              StringEquals:
+                aws:SourceAccount:
+                  Ref: AWS::AccountId
+      Policies:
+        - PolicyName: S3TablesLakeFormationPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LakeFormationPermissionsForS3ListTableBucket
+                Effect: Allow
+                Action:
+                  - s3tables:ListTableBuckets
+                Resource: "*"
+              - Sid: LakeFormationDataAccessPermissionsForS3TableBucket
+                Effect: Allow
+                Action:
+                  - s3tables:CreateTableBucket
+                  - s3tables:GetTableBucket
+                  - s3tables:CreateNamespace
+                  - s3tables:GetNamespace
+                  - s3tables:ListNamespaces
+                  - s3tables:DeleteNamespace
+                  - s3tables:DeleteTableBucket
+                  - s3tables:CreateTable
+                  - s3tables:DeleteTable
+                  - s3tables:GetTable
+                  - s3tables:ListTables
+                  - s3tables:RenameTable
+                  - s3tables:UpdateTableMetadataLocation
+                  - s3tables:GetTableMetadataLocation
+                  - s3tables:GetTableData
+                  - s3tables:PutTableData
+                Resource:
+                  Fn::Sub: arn:aws:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/*
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  S3TablesIntegrationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-s3tables-integration-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3TablesIntegrationPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lakeformation:RegisterResource
+                  - lakeformation:RegisterResourceWithPrivilegedAccess
+                  - lakeformation:CreateCatalog
+                  - lakeformation:DeregisterResource
+                  - lakeformation:DescribeResource
+                  - lakeformation:ListResources
+                  - lakeformation:GrantPermissions
+                  - lakeformation:RevokePermissions
+                  - lakeformation:GetDataLakeSettings
+                  - lakeformation:PutDataLakeSettings
+                  - lakeformation:GetDataAccess
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - glue:CreateCatalog
+                  - glue:DeleteCatalog
+                  - glue:GetCatalog
+                  - glue:GetCatalogs
+                  - glue:UpdateCatalog
+                  - glue:PassConnection
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - sts:GetCallerIdentity
+                Resource: "*"
+              # Needed only when the account has turned on Glue Data Catalog
+              # encryption at rest (SSE-KMS): every glue:CreateCatalog then goes
+              # through the customer-managed key and fails with
+              # GlueEncryptionException / kms:Decrypt AccessDenied. That is an
+              # account-and-region setting the workshop does not control, and it
+              # went unnoticed because in an account where s3tablescatalog already
+              # exists CreateCatalog short-circuits on AlreadyExists and never
+              # touches KMS. Scoped with kms:ViaService so this grants nothing
+              # beyond Glue's use of the key; Resource stays "*" because the key
+              # id is whatever the account configured, discoverable only at
+              # runtime via get-data-catalog-encryption-settings.
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      Fn::Sub: glue.${AWS::Region}.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                  - iam:GetRole
+                Resource:
+                  Fn::GetAtt:
+                    - S3TablesLakeFormationRole
+                    - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  S3TablesIntegrationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ResourcePrefix}-s3tables-integration
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role:
+        Fn::GetAtt:
+          - S3TablesIntegrationLambdaRole
+          - Arn
+      Environment:
+        Variables:
+          ACCOUNT_ID:
+            Ref: AWS::AccountId
+          REGION:
+            Ref: AWS::Region
+          LF_ROLE_ARN:
+            Fn::GetAtt:
+              - S3TablesLakeFormationRole
+              - Arn
+          TABLE_BUCKET_NAME:
+            Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+          PARTICIPANT_ROLE_NAME:
+            Ref: ParticipantRoleName
+          LAMBDA_ROLE_ARN:
+            Fn::GetAtt:
+              - S3TablesIntegrationLambdaRole
+              - Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+
+              request_type = event['RequestType']
+              account_id = os.environ['ACCOUNT_ID']
+              region = os.environ['REGION']
+              lf_role_arn = os.environ['LF_ROLE_ARN']
+              table_bucket_name = os.environ.get('TABLE_BUCKET_NAME', f'genomics-tables-{account_id}')
+              participant_role_name = os.environ.get('PARTICIPANT_ROLE_NAME', 'WSParticipantRole')
+              participant_role_arn = f'arn:aws:iam::{account_id}:role/{participant_role_name}'
+
+              lf = boto3.client('lakeformation')
+              glue = boto3.client('glue')
+
+              resource_arn = f"arn:aws:s3tables:{region}:{account_id}:bucket/*"
+
+              errors = []
+
+              # This Lambda's own execution role, which it adds as a Lake Formation
+              # admin so it can create the federated catalog. It used to be
+              # recovered by string-munging the STS caller identity and then
+              # matching a hardcoded 'genomics-s3tables-integration-role'. The
+              # match failed for any non-default ResourcePrefix -- and now for
+              # every deployment, since the role name is region-qualified --
+              # leaving a session-suffixed assumed-role ARN that Lake Formation
+              # rejects as a principal. CloudFormation knows the ARN; use it.
+              lambda_role_arn = os.environ['LAMBDA_ROLE_ARN']
+
+              # The subset of the DataLakeSettings document that put_data_lake_settings
+              # accepts. Read-only fields returned by get_data_lake_settings would be
+              # rejected, so the carry-over below filters against this list.
+              WRITABLE_LF_SETTINGS = {
+                  'DataLakeAdmins', 'ReadOnlyAdmins',
+                  'CreateDatabaseDefaultPermissions', 'CreateTableDefaultPermissions',
+                  'Parameters', 'TrustedResourceOwners',
+                  'AllowExternalDataFiltering', 'AllowFullTableExternalDataAccess',
+                  'ExternalDataFilteringAllowList', 'AuthorizedSessionTagValueList',
+              }
+
+              try:
+                  if request_type == 'Create':
+                      # Step 0: Add both Lambda role and participant role as Lake Formation admins
+                      # Lambda role needs admin for catalog creation; participant role needs admin
+                      # to bypass grant restrictions on the s3tablescatalog/BUCKET nested catalog.
+                      logger.info(f"Setting up Lake Formation admins: {lambda_role_arn}, {participant_role_arn}")
+                      try:
+                          current_settings = lf.get_data_lake_settings()
+                          settings = current_settings.get('DataLakeSettings', {}) or {}
+                          current_admins = settings.get('DataLakeAdmins', [])
+                          admin_ids = [a.get('DataLakePrincipalIdentifier') for a in current_admins]
+
+                          for role_arn in [lambda_role_arn, participant_role_arn]:
+                              if role_arn not in admin_ids:
+                                  current_admins.append({'DataLakePrincipalIdentifier': role_arn})
+                                  admin_ids.append(role_arn)
+                                  logger.info(f"Adding {role_arn} as Lake Formation admin")
+
+                          # Written unconditionally, even when both ARNs are already in
+                          # the list. Lake Formation resolves a principal ARN to the IAM
+                          # entity's unique id when the setting is stored, so an entry
+                          # naming a role that has since been deleted and recreated under
+                          # the same name is stale: the ARN still reads back from
+                          # get_data_lake_settings, but authorisation fails. That is
+                          # exactly what a rolled-back stack leaves behind, since the
+                          # rollback deletes this Lambda's own role and the next attempt
+                          # creates a new one with the same name. Observed live in
+                          # us-west-2: the first attempt added the role and reached
+                          # create_catalog (failing later, on KMS), while every retry
+                          # skipped this write as "already configured" and then failed
+                          # with "Insufficient Lake Formation permission(s): Required
+                          # Create Catalog on Catalog". Re-putting the same list rebinds
+                          # the entries and is otherwise a no-op; other principals in the
+                          # account keep their admin rights because the list is read
+                          # first and appended to, never replaced.
+                          #
+                          # Every other setting is carried over from the get above.
+                          # put_data_lake_settings replaces the whole document, so
+                          # sending only DataLakeAdmins silently resets the rest --
+                          # in this test account that would have wiped
+                          # Parameters.CROSS_ACCOUNT_VERSION=3 and SET_CONTEXT=TRUE,
+                          # which belong to other workloads sharing the account. It
+                          # mattered less when the write happened at most once; now
+                          # that it runs on every deploy it would clobber them
+                          # repeatedly.
+                          new_settings = {k: v for k, v in settings.items() if k in WRITABLE_LF_SETTINGS}
+                          new_settings['DataLakeAdmins'] = current_admins
+                          lf.put_data_lake_settings(DataLakeSettings=new_settings)
+                          logger.info(f"Lake Formation admins written ({len(current_admins)} principals)")
+                      except Exception as e:
+                          logger.warning(f"Could not set Lake Formation admins: {e}")
+                          # Continue anyway - might already have permissions
+
+                      # Step 1: Register S3 Tables with Lake Formation (with privileged access for analytics integration)
+                      # See: https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-aws.html
+                      logger.info(f"Registering resource: {resource_arn}")
+                      try:
+                          lf.register_resource(
+                              ResourceArn=resource_arn,
+                              UseServiceLinkedRole=False,
+                              RoleArn=lf_role_arn,
+                              WithFederation=True,
+                              HybridAccessEnabled=True
+                          )
+                          logger.info("Resource registered successfully with hybrid access")
+                      except lf.exceptions.AlreadyExistsException:
+                          logger.info("Resource already registered")
+                      except Exception as e:
+                          errors.append(f"register_resource: {e}")
+                          logger.error(f"Critical: Register resource failed: {e}")
+
+                      # Step 2: Create Glue Catalog for S3 Tables federation with AllowFullTableExternalDataAccess
+                      # Per AWS docs: https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-aws.html
+                      #
+                      # Checked for existence BEFORE creating, because s3tablescatalog
+                      # is a per-region singleton that anything else in the account may
+                      # already have created (S3 Tables console, another workshop, a
+                      # SageMaker/Lakehouse setup). Relying on AlreadyExistsException is
+                      # not enough: Lake Formation authorises CreateCatalog before Glue
+                      # gets as far as the existence check, so in a region where the
+                      # catalog exists but this role lacks LF's Create Catalog privilege
+                      # the call returns AccessDeniedException("Insufficient Lake
+                      # Formation permission(s): Required Create Catalog on Catalog")
+                      # rather than AlreadyExists -- and no amount of retrying clears it.
+                      # Observed live in us-west-2, where the catalog had been created
+                      # months earlier by another workload; us-east-1 hid the problem by
+                      # returning AlreadyExists for the very same situation.
+                      #
+                      # An existing catalog is fine to adopt as long as it federates to
+                      # the same S3 Tables ARN -- that is the only property the rest of
+                      # this stack depends on. If it points somewhere else, say so
+                      # instead of silently querying the wrong data.
+                      logger.info("Checking for existing Glue catalog: s3tablescatalog")
+                      existing = None
+                      try:
+                          existing = glue.get_catalog(CatalogId='s3tablescatalog')['Catalog']
+                      except glue.exceptions.EntityNotFoundException:
+                          pass
+                      except Exception as e:
+                          # Not fatal on its own: fall through to create_catalog, which
+                          # will report the real problem if there is one.
+                          logger.warning(f"get_catalog failed, will try to create: {e}")
+
+                      if existing:
+                          federated_to = existing.get('FederatedCatalog', {}).get('Identifier')
+                          if federated_to == resource_arn:
+                              logger.info("Catalog already exists and federates to "
+                                          f"{federated_to}; reusing it")
+                          else:
+                              errors.append(
+                                  f"catalog s3tablescatalog already exists but federates to "
+                                  f"{federated_to!r}, not {resource_arn!r}")
+                              logger.error(f"Critical: {errors[-1]}")
+                      else:
+                          logger.info("Creating Glue catalog: s3tablescatalog")
+                          try:
+                              glue.create_catalog(
+                                  Name='s3tablescatalog',
+                                  CatalogInput={
+                                      'FederatedCatalog': {
+                                          'Identifier': resource_arn,
+                                          'ConnectionName': 'aws:s3tables'
+                                      },
+                                      'CreateDatabaseDefaultPermissions': [],
+                                      'CreateTableDefaultPermissions': [],
+                                      'AllowFullTableExternalDataAccess': "True"
+                                  }
+                              )
+                              logger.info("Glue catalog created successfully with external data access")
+                          except glue.exceptions.AlreadyExistsException:
+                              # Raced with something else creating it. Harmless.
+                              logger.info("Catalog was created concurrently; reusing it")
+                          except Exception as e:
+                              errors.append(f"create_catalog: {e}")
+                              logger.error(f"Critical: Create catalog failed: {e}")
+
+                      # Fail CloudFormation if critical steps failed
+                      # NOTE: LF grants to participant role are handled by S3TablesLFGrant custom resource
+                      # which runs after table creation (CreateGenomicVariantsTableA59F72E0) completes,
+                      # ensuring Glue databases exist before grant_permissions is called.
+                      if errors:
+                          raise Exception(f"S3 Tables integration failed: {'; '.join(errors)}")
+
+                      return {
+                          'PhysicalResourceId': 's3tables-integration',
+                          'Data': {'Status': 'Success', 'CatalogName': 's3tablescatalog'}
+                      }
+
+                  elif request_type == 'Delete':
+                      logger.info("Delete requested - preserving resources")
+                      return {'PhysicalResourceId': 's3tables-integration'}
+
+                  elif request_type == 'Update':
+                      return {'PhysicalResourceId': 's3tables-integration'}
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  raise
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - S3TablesIntegrationLambdaRole
+      - S3TablesLakeFormationRole
+  S3TablesIntegrationProviderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: InvokeLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - Fn::GetAtt:
+                      - S3TablesIntegrationLambda
+                      - Arn
+                  - Fn::Sub:
+                      - "${LambdaArn}:*"
+                      - LambdaArn:
+                          Fn::GetAtt:
+                            - S3TablesIntegrationLambda
+                            - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  S3TablesIntegrationProvider:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57.zip
+      Description: AWS CDK resource provider framework - onEvent (S3TablesIntegration)
+      Environment:
+        Variables:
+          USER_ON_EVENT_FUNCTION_ARN:
+            Fn::GetAtt:
+              - S3TablesIntegrationLambda
+              - Arn
+      Handler: framework.onEvent
+      Role:
+        Fn::GetAtt:
+          - S3TablesIntegrationProviderRole
+          - Arn
+      Runtime: nodejs22.x
+      Timeout: 900
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - S3TablesIntegrationProviderRole
+  S3TablesIntegration:
+    Type: Custom::S3TablesIntegration
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+          - S3TablesIntegrationProvider
+          - Arn
+    DependsOn:
+      - GenomicsTableBucketE3D503E2
+      - S3TablesLakeFormationRole
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+  # S3TablesLFGrant: Grant Lake Formation permissions to participant role AFTER tables are created.
+  # Runs after S3TablesIntegration (Glue catalog registered) AND CreateGenomicVariantsTableA59F72E0
+  # (Glue databases exist), fixing the race condition where grant_permissions failed with
+  # "Insufficient Glue permissions to access database" when tables were not yet created.
+  S3TablesLFGrantLambda:
+    Type: AWS::Lambda::Function
+    Condition: CreateTables
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ResourcePrefix}-s3tables-lf-grant
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 600
+      Role:
+        Fn::GetAtt:
+          - S3TablesIntegrationLambdaRole
+          - Arn
+      Environment:
+        Variables:
+          ACCOUNT_ID:
+            Ref: AWS::AccountId
+          TABLE_BUCKET_NAME:
+            Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+          PARTICIPANT_ROLE_NAME:
+            Ref: ParticipantRoleName
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          import time
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def wait_for_glue_db(glue, catalog_id, db_name, timeout=240, interval=10):
+              """Poll until Glue DB is registered (S3 Tables federation is async after table creation)."""
+              elapsed = 0
+              while elapsed < timeout:
+                  try:
+                      glue.get_database(CatalogId=catalog_id, Name=db_name)
+                      logger.info(f"Glue DB '{db_name}' is ready after {elapsed}s")
+                      return
+                  except glue.exceptions.EntityNotFoundException:
+                      logger.info(f"Waiting for Glue DB '{db_name}'... ({elapsed}s elapsed)")
+                      time.sleep(interval)
+                      elapsed += interval
+              raise Exception(f"Glue DB '{db_name}' not found after {timeout}s — S3 Tables federation may not have completed")
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+              request_type = event['RequestType']
+
+              if request_type != 'Create':
+                  return {'PhysicalResourceId': 's3tables-lf-grant'}
+
+              account_id = os.environ['ACCOUNT_ID']
+              table_bucket_name = os.environ.get('TABLE_BUCKET_NAME', f'genomics-tables-{account_id}')
+              participant_role_name = os.environ.get('PARTICIPANT_ROLE_NAME', 'WSParticipantRole')
+              participant_role_arn = f'arn:aws:iam::{account_id}:role/{participant_role_name}'
+
+              lf = boto3.client('lakeformation')
+              glue = boto3.client('glue')
+              catalog_id = f'{account_id}:s3tablescatalog/{table_bucket_name}'
+
+              # Wait for Glue federation to register DBs before attempting grants.
+              # S3 Tables registers Glue databases asynchronously after table creation completes,
+              # so DependsOn alone is insufficient — we must poll until the DB exists.
+              for db in ['variant_analytics']:
+                  wait_for_glue_db(glue, catalog_id, db)
+
+              grants = [
+                  {'Resource': {'Database': {'CatalogId': catalog_id, 'Name': 'variant_analytics'}}, 'Permissions': ['ALL', 'DESCRIBE']},
+                  {'Resource': {'Table': {'CatalogId': catalog_id, 'DatabaseName': 'variant_analytics', 'TableWildcard': {}}}, 'Permissions': ['SELECT', 'DESCRIBE', 'ALL']},
+              ]
+
+              for g in grants:
+                  try:
+                      lf.grant_permissions(
+                          Principal={'DataLakePrincipalIdentifier': participant_role_arn},
+                          Resource=g['Resource'],
+                          Permissions=g['Permissions']
+                      )
+                      logger.info(f"Granted {g['Permissions']} on {list(g['Resource'].keys())[0]}")
+                  except Exception as e:
+                      logger.error(f"Grant failed: {e}")
+                      raise
+
+              return {
+                  'PhysicalResourceId': 's3tables-lf-grant',
+                  'Data': {'Status': 'Success'}
+              }
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - S3TablesIntegrationLambdaRole
+  S3TablesLFGrantProviderRole:
+    Type: AWS::IAM::Role
+    Condition: CreateTables
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: InvokeLFGrantLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - Fn::GetAtt:
+                      - S3TablesLFGrantLambda
+                      - Arn
+                  - Fn::Sub:
+                      - "${LambdaArn}:*"
+                      - LambdaArn:
+                          Fn::GetAtt:
+                            - S3TablesLFGrantLambda
+                            - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  S3TablesLFGrantProvider:
+    Type: AWS::Lambda::Function
+    Condition: CreateTables
+    Properties:
+      Code:
+        S3Bucket:
+          Ref: CdkAssetsBucket
+        S3Key:
+          Fn::Sub: ${CdkAssetsPrefix}07a90cc3efdfc34da22208dcd9d211f06f5b0e01b21e778edc7c3966b1f61d57.zip
+      Description: AWS CDK resource provider framework - onEvent (S3TablesLFGrant)
+      Environment:
+        Variables:
+          USER_ON_EVENT_FUNCTION_ARN:
+            Fn::GetAtt:
+              - S3TablesLFGrantLambda
+              - Arn
+      Handler: framework.onEvent
+      Role:
+        Fn::GetAtt:
+          - S3TablesLFGrantProviderRole
+          - Arn
+      Runtime: nodejs22.x
+      Timeout: 900
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+    DependsOn:
+      - S3TablesLFGrantProviderRole
+  S3TablesLFGrant:
+    Type: Custom::S3TablesLFGrant
+    Condition: CreateTables
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+          - S3TablesLFGrantProvider
+          - Arn
+    DependsOn:
+      - S3TablesIntegration
+      - CreateGenomicVariantsTableA59F72E0
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+  # EventBridge rule to trigger data loading when VEP workflow completes
+  VepWorkflowCompletionRule:
+    Type: AWS::Events::Rule
+    Condition: LoadData
+    Properties:
+      Name:
+        Fn::Sub: ${ResourcePrefix}-vep-completion-trigger
+      Description: Trigger data loading when VEP workflow run completes
+      # Matched on runOutputUri, not just status. status:COMPLETED alone fires on
+      # EVERY HealthOmics run in the account -- observed live in a shared account
+      # where unrelated runs would each re-run our loader. runOutputUri narrows it
+      # to runs writing into the VEP output bucket without coupling this stack to
+      # the VEP stack's workflow id (which it cannot know: the two stacks deploy
+      # independently, in either order).
+      EventPattern:
+        source:
+          - aws.omics
+        detail-type:
+          - Run Status Change
+        detail:
+          status:
+            - COMPLETED
+          runOutputUri:
+            - prefix:
+                Fn::If:
+                  - HasVepOutputBucket
+                  - Fn::Sub: s3://${VepOutputBucket}/
+                  - Fn::Sub: s3://omics-output-${AWS::Region}-${AWS::AccountId}/
+      State: ENABLED
+      Targets:
+        - Id: TriggerDataLoading
+          Arn:
+            Fn::Sub: arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${DataLoadingCodeBuildProject}
+          RoleArn:
+            Fn::GetAtt:
+              - EventBridgeCodeBuildRole
+              - Arn
+    DependsOn:
+      - DataLoadingCodeBuildProject
+  EventBridgeCodeBuildRole:
+    Type: AWS::IAM::Role
+    Condition: LoadData
+    Properties:
+      RoleName:
+        Fn::Sub: ${ResourcePrefix}-eventbridge-codebuild-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartCodeBuildPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                Resource:
+                  Fn::GetAtt:
+                    - DataLoadingCodeBuildProject
+                    - Arn
+      Tags:
+        - Key: ManagedBy
+          Value: CDK
+        - Key: Project
+          Value: HealthOmicsWorkshop
+  CDKMetadata:
+    Type: AWS::CDK::Metadata
+    Properties:
+      Analytics: v2:deflate64:H4sIAAAAAAAA/1VPQW6DMBB8S+7GbYPygASpvVQqAqk9oo1ZiAvYkXddhCz/vcKhbXqamZ0ZjXYv9/lBPu5gpky1Qzbqsww1gxpE0ZkSHEzI6FZRWNNq1tYImKkJlMtw8mpAXs2N3eAEhFEAX9CALDrzYd3w4qy/Cg2TDJUdce0kLO2o1ZLGEotihOncggzP3qg0V3Tml9fa9COy/bu8woLuHR1t0XsdBeUNECGTPK4QRYVkvVMolCe2U+M2TTKUzn7pFp04zlQk9yccRWrXDL02vfhvplfu+Jvnq+coyoUv1jzk8imXh90naZ05b1hPKKsbfgP2BIvDfQEAAA==
+    Metadata:
+      aws:cdk:path: S3TablesStack/CDKMetadata/Default
+Outputs:
+  S3TableBucketName:
+    Description: Name of the S3 Table Bucket
+    Value:
+      Fn::Sub: genomics-tables${TableBucketSuffix}-${AWS::AccountId}
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-TableBucketName
+  AthenaWorkgroupName:
+    Description: Name of the Athena workgroup
+    Value:
+      Fn::Sub: ${ResourcePrefix}-workgroup
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-AthenaWorkgroup
+  DataLoaderProjectName:
+    Condition: LoadData
+    Description: Name of the CodeBuild project for data loading
+    Value:
+      Ref: DataLoadingCodeBuildProject
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-DataLoaderProject

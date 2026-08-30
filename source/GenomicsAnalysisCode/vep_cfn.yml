@@ -1,0 +1,986 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'VEP Annotation Workflow infrastructure for AWS HealthOmics'
+
+Parameters:
+  # Every RoleName below appends ${AWS::Region} to this prefix. IAM is a global
+  # namespace, so without the region the four roles collide across regions: this
+  # workshop declares both us-east-1 and us-west-2 as deployable, and deploying
+  # the second one failed with "The policy OutputBucketAccess already exists on
+  # the role vep-annotation-healthomics-workflow-role" -- then could not roll
+  # back cleanly, leaving the stack in ROLLBACK_FAILED. S3 bucket names already
+  # carry the region; ECR repositories and HealthOmics workflows are per-region.
+  ResourcePrefix:
+    Type: String
+    Default: vep-annotation
+    Description: Prefix for resource names
+
+  # Workshop Studio Assets Bucket parameters
+  AssetsBucketName:
+    Type: String
+    Default: ''
+    Description: Workshop Studio assets bucket name (auto-populated by Workshop Studio)
+
+  AssetsBucketPrefix:
+    Type: String
+    Default: ''
+    Description: Workshop Studio assets bucket prefix (auto-populated by Workshop Studio)
+
+  VepDockerImage:
+    Type: String
+    Default: ensemblorg/ensembl-vep:release_114.2
+    Description: Source VEP Docker image to migrate
+
+  # The ECR repository name used to be hardcoded as ensemblorg/ensembl-vep in six
+  # places (the repository, the workflow parameter, and four IAM policy ARNs). In
+  # any account that already has that repository -- a shared workshop account, or
+  # a second run of this stack -- CREATE fails with RepositoryAlreadyExistsException
+  # and the only escape was UseExistingEcrRepo=true, which skips the image build
+  # the workshop is meant to demonstrate. Making it a parameter means the build
+  # path stays testable without deleting anyone else's repository.
+  EcrRepositoryName:
+    Type: String
+    Default: ensemblorg/ensembl-vep
+    AllowedPattern: '^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$'
+    Description: ECR repository name for the migrated VEP image. Change it if the default already exists in this account and region.
+
+  VepCacheVersion:
+    Type: String
+    Default: '114'
+    Description: VEP cache version
+
+  VepGenome:
+    Type: String
+    Default: GRCh38
+    Description: Reference genome version for VEP
+
+  VepSpecies:
+    Type: String
+    Default: homo_sapiens
+    Description: Species for VEP cache
+
+  ExistingOmicsRoleArn:
+    Type: String
+    Default: ''
+    Description: ARN of existing OmicsUnifiedJobRole (e.g., from omics-cfn-template stack)
+
+  OutputBucketPrefix:
+    Type: String
+    Default: 'omics-output'
+    Description: Prefix of the shared HealthOmics output S3 bucket. VEP artifacts are written under the vep-annotation/ key prefix in this bucket. The full bucket name is this prefix followed by the region and account ID.
+
+  # The hands-on repo got this bucket from its omics-cfn-template stack, which
+  # this workshop does not deploy -- so nothing created it and the very first
+  # `aws s3 cp` in the migration CodeBuild failed with NoSuchBucket. Create it
+  # here by default, with an escape hatch for stacks layered on top of an
+  # existing Omics deployment (where the bucket already exists and a second
+  # CREATE would fail with BucketAlreadyOwnedByYou).
+  CreateOutputBucket:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Create the HealthOmics output bucket. Set to false if it already exists (e.g. created by an Omics stack).
+
+  InputBucketName:
+    Type: String
+    Default: ''
+    Description: Name of S3 bucket containing input VCF files (required for IAM permissions)
+
+  VepCacheBucketName:
+    Type: String
+    Default: ''
+    Description: Name of S3 bucket containing VEP cache files (required for IAM permissions)
+
+  # EnableVepCacheDownload was removed: its ShouldDownloadVepCache condition was
+  # referenced by no resource, so the parameter did nothing. It also described
+  # behaviour this workshop does not have -- there is no ~30GB cache download.
+  # VepCacheCodeBuildProject stages the prebuilt ~370MB chr22 subset cache from
+  # the assets bucket ("offline mode"), and it is gated by
+  # ShouldCreateOmicsWorkflow, not by any cache-download flag.
+
+  VepWorkflowZipS3Uri:
+    Type: String
+    Default: ''
+    Description: S3 URI of VEP workflow ZIP file (optional - uses AssetsBucket if empty)
+
+  CreateOmicsWorkflow:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Create HealthOmics workflow resource (default true)
+
+  UseExistingEcrRepo:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Set to true to skip ECR repository creation (use existing repo)
+
+  # Renamed from SyntheticVcfKey: the input is now real 1000 Genomes data
+  # (65 NA12* samples, GRCh38, two pharmacogenomics loci on chr22), not a
+  # synthetic VCF. Contig naming must be bare '22' to match the cache.
+  InputVcfKey:
+    Type: String
+    Default: 'na12_chr22.vcf.gz'
+    Description: Assets-bucket key (after prefix) of the multi-sample chr22 input VCF for the offline VEP run
+
+  CacheTarKey:
+    Type: String
+    Default: 'vep/vep_cache_homo_sapiens_114_GRCh38_chr22.tar.gz'
+    Description: Assets-bucket key (after prefix) of the single-chromosome VEP cache tarball for offline mode
+
+  RunSampleId:
+    Type: String
+    Default: 'na12_chr22'
+    Description: Output naming prefix for the VEP run. Not a single sample - the input carries 65 samples.
+
+Conditions:
+  CreateOmicsRole:
+    !Equals [!Ref ExistingOmicsRoleArn, '']
+  CreateEcrRepo:
+    !Equals [!Ref UseExistingEcrRepo, 'false']
+  HasInputBucket:
+    !Not [!Equals [!Ref InputBucketName, '']]
+  HasVepCacheBucket:
+    !Not [!Equals [!Ref VepCacheBucketName, '']]
+  ShouldCreateOutputBucket:
+    !Equals [!Ref CreateOutputBucket, 'true']
+  HasAssetsBucket:
+    !Not [!Equals [!Ref AssetsBucketName, '']]
+  HasCustomWorkflowZip:
+    !Not [!Equals [!Ref VepWorkflowZipS3Uri, '']]
+  ShouldCreateOmicsWorkflow:
+    !And
+      - !Equals [!Ref CreateOmicsWorkflow, 'true']
+      - !Or
+        - !Not [!Equals [!Ref AssetsBucketName, '']]
+        - !Not [!Equals [!Ref VepWorkflowZipS3Uri, '']]
+  # Trigger-lambda role is shared by the ECR docker-build trigger and the
+  # VEP run trigger, so it must exist when either path is active.
+  NeedsCodeBuildTriggerRole:
+    !Or
+      - !Condition CreateEcrRepo
+      - !Condition ShouldCreateOmicsWorkflow
+
+Resources:
+  # =============================================================================
+  # HealthOmics output bucket
+  # =============================================================================
+  # Holds the staged input VCF/cache (vep-annotation/input/) and the workflow
+  # results (vep-annotation/runs/). The S3 Tables loader reads the annotated VCF
+  # back out of here -- its VEP_OUTPUT_BUCKET is built from the same
+  # ${prefix}-${region}-${account} convention, so the name is contractual
+  # between the two stacks.
+  OmicsOutputBucket:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateOutputBucket
+    Properties:
+      BucketName: !Sub '${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # =============================================================================
+  # ECR Repository for VEP
+  # =============================================================================
+
+  ECRVep:
+    Type: AWS::ECR::Repository
+    Condition: CreateEcrRepo
+    Properties:
+      RepositoryName: !Ref EcrRepositoryName
+      RepositoryPolicyText:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowOmicsToPull
+            Effect: Allow
+            Principal:
+              Service: omics.amazonaws.com
+            Action:
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+              - ecr:BatchCheckLayerAvailability
+
+  # =============================================================================
+  # CodeBuild for VEP Docker Image Migration
+  # =============================================================================
+
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateEcrRepo
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}-codebuild-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: CodeBuildServiceRolePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:GetAuthorizationToken
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+
+  VepDockerCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: CreateEcrRepo
+    Properties:
+      Name: !Sub '${ResourcePrefix}-docker-migration'
+      Description: Migrate VEP Docker image from Docker Hub to ECR
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:4.0
+        PrivilegedMode: true
+        Type: LINUX_CONTAINER
+        EnvironmentVariables:
+          - Name: SOURCE_IMAGE
+            Value: !Ref VepDockerImage
+          - Name: ECR_REPO
+            Value: !GetAtt ECRVep.RepositoryUri
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - echo Logging in to Amazon ECR...
+                - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REPO
+            build:
+              commands:
+                - echo Build started on `date`
+                - echo Pulling source image $SOURCE_IMAGE
+                - docker pull $SOURCE_IMAGE
+                - TAG=$(echo $SOURCE_IMAGE | cut -d':' -f2)
+                - echo Tagging image as $ECR_REPO:$TAG
+                - docker tag $SOURCE_IMAGE $ECR_REPO:$TAG
+                - echo Pushing to ECR
+                - docker push $ECR_REPO:$TAG
+            post_build:
+              commands:
+                - echo Build completed on `date`
+                - echo "ECR_IMAGE_URI=$ECR_REPO:$TAG" > build_output.txt
+      TimeoutInMinutes: 30
+
+  # =============================================================================
+  # Lambda to Trigger CodeBuild
+  # =============================================================================
+
+  TriggerCodeBuildLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: NeedsCodeBuildTriggerRole
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}-trigger-lambda-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: TriggerCodeBuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*'
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource:
+                  # Docker-build project exists only when creating the ECR repo
+                  - !If [CreateEcrRepo, !GetAtt VepDockerCodeBuildProject.Arn, !Ref 'AWS::NoValue']
+                  # Run-trigger project exists when an Omics workflow is created.
+                  # Use Sub instead of GetAtt to avoid circular dependency:
+                  # TriggerCodeBuildLambdaRole -> VepCacheCodeBuildProject -> VepOmicsWorkflow -> TriggerVepDockerBuild -> TriggerCodeBuildLambda -> TriggerCodeBuildLambdaRole
+                  - !If [ShouldCreateOmicsWorkflow, !Sub 'arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${ResourcePrefix}-vepcache-download', !Ref 'AWS::NoValue']
+
+  TriggerCodeBuildLambda:
+    Type: AWS::Lambda::Function
+    Condition: CreateEcrRepo
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}-trigger-codebuild'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt TriggerCodeBuildLambdaRole.Arn
+      Timeout: 900
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import time
+          import cfnresponse
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+
+              request_type = event['RequestType']
+              properties = event['ResourceProperties']
+              project_name = properties['ProjectName']
+              ecr_repo = properties['EcrRepo']
+              source_image = properties['SourceImage']
+
+              response_data = {}
+
+              try:
+                  if request_type in ['Create', 'Update']:
+                      codebuild = boto3.client('codebuild')
+
+                      # Start CodeBuild
+                      result = codebuild.start_build(
+                          projectName=project_name,
+                          environmentVariablesOverride=[
+                              {'name': 'SOURCE_IMAGE', 'value': source_image, 'type': 'PLAINTEXT'},
+                              {'name': 'ECR_REPO', 'value': ecr_repo, 'type': 'PLAINTEXT'}
+                          ]
+                      )
+
+                      build_id = result['build']['id']
+                      tag = source_image.split(':')[-1]
+                      ecr_image_uri = f"{ecr_repo}:{tag}"
+
+                      response_data['BuildId'] = build_id
+                      response_data['EcrImageUri'] = ecr_image_uri
+
+                      logger.info(f"Started build: {build_id}")
+
+                      # Synchronously wait for the docker migration build to finish so the
+                      # stack only reports success once the image is actually in ECR.
+                      # This closes the fire-and-forget gap (root cause 1).
+                      build_status = 'IN_PROGRESS'
+                      while True:
+                          # Keep a safety buffer so we always send a CFN response and
+                          # never leave the stack waiting for the full hour.
+                          if context.get_remaining_time_in_millis() < 30000:
+                              raise TimeoutError(
+                                  f"Timed out waiting for build {build_id} "
+                                  f"(last status: {build_status})")
+                          builds = codebuild.batch_get_builds(ids=[build_id])['builds']
+                          build_status = builds[0]['buildStatus']
+                          logger.info(f"Build {build_id} status: {build_status}")
+                          if build_status != 'IN_PROGRESS':
+                              break
+                          time.sleep(15)
+
+                      if build_status == 'SUCCEEDED':
+                          cfnresponse.send(event, context, cfnresponse.SUCCESS, response_data)
+                      else:
+                          cfnresponse.send(
+                              event, context, cfnresponse.FAILED,
+                              {'Error': f"Docker migration build {build_id} "
+                                        f"ended with status {build_status}"})
+                  else:
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, response_data)
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+
+  # Custom resource to trigger CodeBuild
+  TriggerVepDockerBuild:
+    Type: Custom::TriggerCodeBuild
+    Condition: CreateEcrRepo
+    Properties:
+      ServiceToken: !GetAtt TriggerCodeBuildLambda.Arn
+      ProjectName: !Ref VepDockerCodeBuildProject
+      EcrRepo: !GetAtt ECRVep.RepositoryUri
+      SourceImage: !Ref VepDockerImage
+
+  # =============================================================================
+  # VEP Cache Download CodeBuild (Optional - for large cache files)
+  # =============================================================================
+
+  VepCacheCodeBuildRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldCreateOmicsWorkflow
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}-vepcache-codebuild-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: VepCacheCodeBuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+                  - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}/*'
+              - !If
+                - HasAssetsBucket
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:ListBucket
+                    - s3:GetBucketLocation
+                  Resource:
+                    - !Sub 'arn:aws:s3:::${AssetsBucketName}'
+                    - !Sub 'arn:aws:s3:::${AssetsBucketName}/*'
+                - !Ref 'AWS::NoValue'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+              - Effect: Allow
+                Action:
+                  - ecr:DescribeImages
+                Resource:
+                  - !If
+                    - CreateEcrRepo
+                    - !GetAtt ECRVep.Arn
+                    - !Sub 'arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}'
+              - Effect: Allow
+                Action:
+                  - omics:StartRun
+                  - omics:GetWorkflow
+                Resource:
+                  - !Sub 'arn:aws:omics:${AWS::Region}:${AWS::AccountId}:workflow/*'
+                  - !Sub 'arn:aws:omics:${AWS::Region}:${AWS::AccountId}:run/*'
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !If
+                    - CreateOmicsRole
+                    - !GetAtt OmicsAccessRole.Arn
+                    - !Ref ExistingOmicsRoleArn
+
+  VepCacheCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: ShouldCreateOmicsWorkflow
+    Properties:
+      Name: !Sub '${ResourcePrefix}-vepcache-download'
+      Description: Stage the chr22 multi-sample VCF + subset cache and trigger the offline VEP workflow run
+      ServiceRole: !GetAtt VepCacheCodeBuildRole.Arn
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:4.0
+        PrivilegedMode: false
+        Type: LINUX_CONTAINER
+        EnvironmentVariables:
+          - Name: VEP_VERSION
+            Value: !Ref VepCacheVersion
+          - Name: VEP_GENOME
+            Value: !Ref VepGenome
+          - Name: VEP_SPECIES
+            Value: !Ref VepSpecies
+          # Ref the bucket when this stack creates it, rather than re-deriving the
+          # name with !Sub. Both yield the same string, but the Ref is what makes
+          # CloudFormation order the bucket ahead of this project -- and the build's
+          # first action is an `aws s3 cp` into it, so starting early means
+          # NoSuchBucket. DependsOn cannot express this: it is rejected outright
+          # when the target is excluded by its condition (cfn-lint E3005).
+          - Name: OUTPUT_BUCKET
+            Value: !If
+              - ShouldCreateOutputBucket
+              - !Ref OmicsOutputBucket
+              - !Sub '${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+          - Name: WORKFLOW_ID
+            Value: !If
+              - ShouldCreateOmicsWorkflow
+              - !GetAtt VepOmicsWorkflow.Id
+              - ''
+          - Name: OMICS_ROLE_ARN
+            Value: !If
+              - CreateOmicsRole
+              - !GetAtt OmicsAccessRole.Arn
+              - !Ref ExistingOmicsRoleArn
+          - Name: ECR_REGISTRY
+            Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'
+          - Name: AWS_REGION_NAME
+            Value: !Ref AWS::Region
+          - Name: ASSETS_BUCKET
+            Value: !Ref AssetsBucketName
+          - Name: ASSETS_PREFIX
+            Value: !Ref AssetsBucketPrefix
+          - Name: INPUT_VCF_KEY
+            Value: !Ref InputVcfKey
+          - Name: CACHE_TAR_KEY
+            Value: !Ref CacheTarKey
+          - Name: RUN_SAMPLE_ID
+            Value: !Ref RunSampleId
+          - Name: VEP_IMAGE_TAG
+            Value: !Select [1, !Split [':', !Ref VepDockerImage]]
+          - Name: VEP_ECR_REPO_NAME
+            Value: !Ref EcrRepositoryName
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - echo "Staging the chr22 multi-sample VCF + subset cache from assets to the run input location (offline mode - no DRAGEN download, no subsetting)"
+                - aws s3 cp "s3://${ASSETS_BUCKET}/${ASSETS_PREFIX}${INPUT_VCF_KEY}" "s3://${OUTPUT_BUCKET}/vep-annotation/input/vcf/${RUN_SAMPLE_ID}.vcf.gz"
+                - aws s3 cp "s3://${ASSETS_BUCKET}/${ASSETS_PREFIX}${CACHE_TAR_KEY}" "s3://${OUTPUT_BUCKET}/vep-annotation/input/cache/vep_cache_chr22.tar.gz"
+            post_build:
+              commands:
+                - |
+                  echo "Waiting for VEP image ${VEP_ECR_REPO_NAME}:${VEP_IMAGE_TAG} in ECR before starting the run..."
+                  IMAGE_READY=false
+                  for i in $(seq 1 60); do
+                    if aws ecr describe-images \
+                         --repository-name "${VEP_ECR_REPO_NAME}" \
+                         --image-ids imageTag="${VEP_IMAGE_TAG}" \
+                         --region "${AWS_REGION_NAME}" >/dev/null 2>&1; then
+                      echo "VEP image ${VEP_ECR_REPO_NAME}:${VEP_IMAGE_TAG} is available."
+                      IMAGE_READY=true
+                      break
+                    fi
+                    echo "Attempt ${i}/60: image not available yet, waiting 15s..."
+                    sleep 15
+                  done
+                  if [ "${IMAGE_READY}" != "true" ]; then
+                    echo "ERROR: VEP image ${VEP_ECR_REPO_NAME}:${VEP_IMAGE_TAG} not available after ~15 min; aborting before start-run."
+                    exit 1
+                  fi
+                - |
+                  if [ -n "${WORKFLOW_ID}" ]; then
+                    RUN_RESULT=$(aws omics start-run \
+                      --workflow-id ${WORKFLOW_ID} \
+                      --role-arn "${OMICS_ROLE_ARN}" \
+                      --name "vep-auto-run-$(date +%Y%m%d-%H%M%S)" \
+                      --output-uri "s3://${OUTPUT_BUCKET}/vep-annotation/runs/" \
+                      --parameters "{\"vcf\":\"s3://${OUTPUT_BUCKET}/vep-annotation/input/vcf/${RUN_SAMPLE_ID}.vcf.gz\",\"cache_tar\":\"s3://${OUTPUT_BUCKET}/vep-annotation/input/cache/vep_cache_chr22.tar.gz\",\"ecr_registry\":\"${ECR_REGISTRY}\",\"ecr_repo\":\"${VEP_ECR_REPO_NAME}\",\"image_tag\":\"${VEP_IMAGE_TAG}\",\"id\":\"${RUN_SAMPLE_ID}\",\"assembly\":\"${VEP_GENOME}\",\"species\":\"${VEP_SPECIES}\",\"cache_version\":\"${VEP_VERSION}\"}" \
+                      --region ${AWS_REGION_NAME} 2>&1) || true
+                    echo "Workflow run started: ${RUN_RESULT}"
+                  else
+                    echo "WORKFLOW_ID not set, skipping workflow run"
+                  fi
+      TimeoutInMinutes: 30
+      QueuedTimeoutInMinutes: 30
+
+  # Lambda to trigger VEP Cache CodeBuild
+  TriggerVepCacheCodeBuildLambda:
+    Type: AWS::Lambda::Function
+    Condition: ShouldCreateOmicsWorkflow
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}-trigger-vepcache-build'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt TriggerCodeBuildLambdaRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import cfnresponse
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info(f"Event: {json.dumps(event)}")
+
+              request_type = event['RequestType']
+              properties = event['ResourceProperties']
+              project_name = properties['ProjectName']
+
+              response_data = {}
+
+              try:
+                  if request_type == 'Create':
+                      codebuild = boto3.client('codebuild')
+
+                      # Start CodeBuild
+                      result = codebuild.start_build(projectName=project_name)
+                      build_id = result['build']['id']
+
+                      response_data['BuildId'] = build_id
+                      logger.info(f"Started VEP cache build: {build_id}")
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, response_data)
+                  else:
+                      # Update/Delete - no action needed
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, response_data)
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+
+  # Custom resource to trigger VEP Cache download
+  # Implicit dependency on VepOmicsWorkflow via WORKFLOW_ID environment variable
+  TriggerVepCacheDownload:
+    Type: Custom::TriggerVepCacheCodeBuild
+    Condition: ShouldCreateOmicsWorkflow
+    Properties:
+      ServiceToken: !GetAtt TriggerVepCacheCodeBuildLambda.Arn
+      ProjectName: !Ref VepCacheCodeBuildProject
+
+  # =============================================================================
+  # HealthOmics Workflow Resource
+  # =============================================================================
+
+  VepOmicsWorkflow:
+    Type: AWS::Omics::Workflow
+    Condition: ShouldCreateOmicsWorkflow
+    # DependsOn TriggerVepDockerBuild removed - when using existing ECR repo, the dependency doesn't exist
+    Properties:
+      Name: !Sub '${ResourcePrefix}-workflow'
+      Description: VEP annotation workflow for HealthOmics
+      Engine: NEXTFLOW
+      Main: main.nf
+      DefinitionUri: !If
+        - HasCustomWorkflowZip
+        - !Ref VepWorkflowZipS3Uri
+        - !Sub 's3://${AssetsBucketName}/${AssetsBucketPrefix}workflows/nextflow/vep-offline-workflow.zip'
+      ParameterTemplate:
+        vcf:
+          Description: Input VCF file (S3 URI)
+        cache_tar:
+          Description: Single-chromosome VEP cache tarball (S3 URI) for offline mode
+        ecr_registry:
+          Description: ECR registry URL
+        ecr_repo:
+          Description: ECR repository name holding the VEP image
+          Optional: true
+        image_tag:
+          Description: Tag of the VEP image in ECR
+          Optional: true
+        id:
+          Description: Sample ID for output naming
+          Optional: true
+        assembly:
+          Description: Reference genome assembly (e.g., GRCh38)
+          Optional: true
+        species:
+          Description: Species name (e.g., homo_sapiens)
+          Optional: true
+        cache_version:
+          Description: VEP cache version (e.g., 114)
+          Optional: true
+
+  # =============================================================================
+  # IAM Role for HealthOmics (if not using existing)
+  # =============================================================================
+
+  OmicsAccessRole:
+    Type: AWS::IAM::Role
+    Condition: CreateOmicsRole
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}-healthomics-workflow-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: omics.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        # Policy 1: Output bucket write access
+        - PolicyName: OutputBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowOutputBucketReadWrite
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+                  - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}/*'
+        # Policy 2: Input bucket read access (if provided)
+        - PolicyName: InputBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowInputBucketRead
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !If
+                  - HasInputBucket
+                  - - !Sub 'arn:aws:s3:::${InputBucketName}'
+                    - !Sub 'arn:aws:s3:::${InputBucketName}/*'
+                  - - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+                    - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}/*'
+        # Policy 3: VEP cache bucket read access (if provided)
+        - PolicyName: VepCacheAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowVepCacheRead
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !If
+                  - HasVepCacheBucket
+                  - - !Sub 'arn:aws:s3:::${VepCacheBucketName}'
+                    - !Sub 'arn:aws:s3:::${VepCacheBucketName}/*'
+                  - - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+                    - !Sub 'arn:aws:s3:::${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}/*'
+        # Policy 4: ECR access for container images
+        - PolicyName: EcrAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowEcrAuth
+                Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: AllowEcrPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource:
+                  - !If
+                    - CreateEcrRepo
+                    - !GetAtt ECRVep.Arn
+                    - !Sub 'arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}'
+        # Policy 5: CloudWatch Logs access
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/omics/*'
+
+# =============================================================================
+# Outputs
+# =============================================================================
+
+Outputs:
+  VepEcrRepositoryUri:
+    Condition: CreateEcrRepo
+    Description: URI of the VEP ECR repository
+    Value: !GetAtt ECRVep.RepositoryUri
+    Export:
+      Name: !Sub '${AWS::StackName}-VepEcrUri'
+
+  VepEcrImageUri:
+    Condition: CreateEcrRepo
+    Description: Full URI of the VEP Docker image in ECR
+    Value: !GetAtt TriggerVepDockerBuild.EcrImageUri
+    Export:
+      Name: !Sub '${AWS::StackName}-VepImageUri'
+
+  CodeBuildProjectName:
+    Condition: CreateEcrRepo
+    Description: Name of the CodeBuild project
+    Value: !Ref VepDockerCodeBuildProject
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildProject'
+
+  OmicsRoleArn:
+    Description: ARN of the HealthOmics access role
+    Value: !If
+      - CreateOmicsRole
+      - !GetAtt OmicsAccessRole.Arn
+      - !Ref ExistingOmicsRoleArn
+    Export:
+      Name: !Sub '${AWS::StackName}-OmicsRoleArn'
+
+  OutputBucketName:
+    Description: Name of the shared HealthOmics output S3 bucket (VEP artifacts under vep-annotation/)
+    Value: !Sub '${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+    Export:
+      Name: !Sub '${AWS::StackName}-OutputBucket'
+
+  VepCacheVersionOutput:
+    Description: VEP cache version for workflow parameters
+    Value: !Ref VepCacheVersion
+    Export:
+      Name: !Sub '${AWS::StackName}-VepCacheVersion'
+
+  VepGenomeOutput:
+    Description: Reference genome version for VEP
+    Value: !Ref VepGenome
+    Export:
+      Name: !Sub '${AWS::StackName}-VepGenome'
+
+  VepSpeciesOutput:
+    Description: Species for VEP cache
+    Value: !Ref VepSpecies
+    Export:
+      Name: !Sub '${AWS::StackName}-VepSpecies'
+
+  VepCacheS3Location:
+    Description: S3 location of VEP cache (after download completes)
+    Value: !Sub
+      - 's3://${BucketName}/vep-cache/${VepSpecies}/${VepCacheVersion}_${VepGenome}/'
+      - BucketName: !Sub '${OutputBucketPrefix}-${AWS::Region}-${AWS::AccountId}'
+    Export:
+      Name: !Sub '${AWS::StackName}-VepCacheLocation'
+
+  VepCacheCodeBuildProjectName:
+    Condition: ShouldCreateOmicsWorkflow
+    Description: Name of the VEP cache download CodeBuild project
+    Value: !Ref VepCacheCodeBuildProject
+    Export:
+      Name: !Sub '${AWS::StackName}-VepCacheCodeBuild'
+
+  OmicsWorkflowId:
+    Condition: ShouldCreateOmicsWorkflow
+    Description: HealthOmics Workflow ID for VEP annotation
+    Value: !GetAtt VepOmicsWorkflow.Id
+    Export:
+      Name: !Sub '${AWS::StackName}-OmicsWorkflowId'
+
+  OmicsWorkflowArn:
+    Condition: ShouldCreateOmicsWorkflow
+    Description: HealthOmics Workflow ARN for VEP annotation
+    Value: !GetAtt VepOmicsWorkflow.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-OmicsWorkflowArn'
+
+  EcrRegistryUri:
+    Description: ECR Registry URI for workflow parameters
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${AWS::StackName}-EcrRegistry'
+
+  InputBucketNameOutput:
+    Condition: HasInputBucket
+    Description: Input bucket name configured for workflow
+    Value: !Ref InputBucketName
+    Export:
+      Name: !Sub '${AWS::StackName}-InputBucket'
+
+  VepCacheBucketNameOutput:
+    Condition: HasVepCacheBucket
+    Description: VEP cache bucket name configured for workflow
+    Value: !Ref VepCacheBucketName
+    Export:
+      Name: !Sub '${AWS::StackName}-VepCacheBucket'
+
+  # =============================================================================
+  # Stack Integration Information
+  # =============================================================================
+  #
+  # To use with omics-cfn-template stack:
+  #   ExistingOmicsRoleArn: !ImportValue omics-cfn-template-OmicsRoleArn
+  #
+  # To use with s3tables-cfn-template stack:
+  #   S3TableBucketArn: !ImportValue s3tables-cfn-template-TableBucketArn
+  #
+  # Example workflow run parameters:
+  #   {
+  #     "vcf": "s3://your-bucket/input/sample.vcf.gz",
+  #     "vep_cache": "s3://your-bucket/vep-cache/",
+  #     "vep_cache_version": "114",
+  #     "vep_species": "homo_sapiens",
+  #     "vep_genome": "GRCh38",
+  #     "ecr_registry": "<account-id>.dkr.ecr.<region>.amazonaws.com",
+  #     "id": "sample-001"
+  #   }
+  #
+  # =============================================================================
+  # IMPORTANT: S3 Bucket Policies for HealthOmics
+  # =============================================================================
+  #
+  # If using EXISTING S3 buckets (input, output, or VEP cache), you MUST add
+  # the following bucket policy to allow HealthOmics service access:
+  #
+  # {
+  #   "Version": "2012-10-17",
+  #   "Statement": [
+  #     {
+  #       "Sid": "AllowHealthOmicsRead",
+  #       "Effect": "Allow",
+  #       "Principal": {
+  #         "Service": "omics.amazonaws.com"
+  #       },
+  #       "Action": [
+  #         "s3:GetObject",
+  #         "s3:GetBucketLocation",
+  #         "s3:ListBucket"
+  #       ],
+  #       "Resource": [
+  #         "arn:aws:s3:::YOUR-BUCKET-NAME",
+  #         "arn:aws:s3:::YOUR-BUCKET-NAME/*"
+  #       ],
+  #       "Condition": {
+  #         "StringEquals": {
+  #           "aws:SourceAccount": "YOUR-ACCOUNT-ID"
+  #         }
+  #       }
+  #     }
+  #   ]
+  # }
+  #
+  # For OUTPUT buckets, also add write permissions:
+  #   "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
+  #
+  # =============================================================================

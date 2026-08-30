@@ -1,0 +1,5 @@
+# sha256 of each CFN template copied from the workshop repo
+# (multimodal-data-analysis-v2). Regenerate with:
+#   deployment/check_template_copies.py --update
+4f627bf3df9ec852269588bda8a099f7e9039a9fc830f56051caeaf9e66cb066  source/GenomicsAnalysisCode/s3tables_cfn.yml
+09e796617b3caee3d23f96cd10957778cca01e93d68365c71b7c441dbb076a71  source/GenomicsAnalysisCode/vep_cfn.yml

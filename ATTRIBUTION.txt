@@ -1,5 +1,23 @@
 The Genomics Tertiary Analysis and Data Lakes Product includes the following third-party software/licensing:
 
+Ensembl Variant Effect Predictor (VEP)
+
+The variant annotation workflow runs the Ensembl VEP container image published by
+Ensembl at docker.io/ensemblorg/ensembl-vep. The image is not redistributed with
+this product; the vep stack pulls it and pushes it into an Amazon ECR repository
+in the deploying account. VEP is released under the Apache License Version 2.0:
+
+  Source:  https://github.com/Ensembl/ensembl-vep
+  License: https://github.com/Ensembl/ensembl-vep/blob/main/LICENSE
+
+The annotation cache the workflow reads is an Ensembl-published cache for
+homo_sapiens GRCh38, subset to a single chromosome. Ensembl data is available
+under the terms described at https://useast.ensembl.org/info/about/legal/.
+
+Publications describing VEP should be cited when results produced with it are
+published: McLaren W. et al., "The Ensembl Variant Effect Predictor", Genome
+Biology (2016) 17:122.
+
 License file for pydicom, a pure-python DICOM library
 
 Copyright (c) 2008-2020 Darcy Mason and pydicom contributors

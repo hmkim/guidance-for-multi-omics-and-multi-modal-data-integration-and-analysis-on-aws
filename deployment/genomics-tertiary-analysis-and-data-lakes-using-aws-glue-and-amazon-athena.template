@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 
 Description: |
-  (SO0077) - This Guidance for Multi-Omics and Multi-Modal Data Integration and Analysis on AWS creates a scalable environment in AWS to prepare genomic, clinical, mutation, expression and imaging data for large-scale analysis and perform interactive queries against a data lake. This solution demonstrates how to 1)Provision Amazon Omics resources to ingest, store and query genomics data, 2) provision serverless data ingestion pipelines for multi-modal data preparation and cataloging, 3) visualize and explore clinical data through an interactive interface, and 4) run interactive analytic queries against a multi-modal data lake. Version v3.0.0.
+  (SO0077) - This Guidance for Multi-Omics and Multi-Modal Data Integration and Analysis on AWS creates a scalable environment in AWS to prepare genomic, clinical, mutation, expression and imaging data for large-scale analysis and perform interactive queries against a data lake. This solution demonstrates how to 1) annotate variants with Ensembl VEP on AWS HealthOmics and store them in Amazon S3 Tables (managed Apache Iceberg) to ingest, store and query genomics data, 2) provision serverless data ingestion pipelines for multi-modal data preparation and cataloging, 3) visualize and explore clinical data through an interactive interface, and 4) run interactive analytic queries against a multi-modal data lake. Version v3.0.0.
 
 Mappings:
   Send:
@@ -38,7 +38,12 @@ Resources:
       - SetupLambdaRole
     Properties:
       Handler: lambda.handler
-      Runtime: python3.9
+      # python3.9 reached end-of-support on 2025-12-15 and 3.8 on 2024-10-14;
+      # AWS blocks function CREATION on both from 2027-02-01, so the old value
+      # would deploy today and then start failing mid-2027. 3.12 matches the
+      # runtime the rest of this solution's functions already use. The handler
+      # only needs crhelper and boto3, both pure-Python here.
+      Runtime: python3.12
       FunctionName: !Sub ${Project}Setup
       Code:
         S3Bucket: !Join ["-", [!FindInMap ["SourceCode", "General", "S3Bucket"], Ref: "AWS::Region"]]

@@ -1,5 +1,5 @@
 # Guidance for Multi-Omics and Multi-Modal Data Integration and Analysis on AWS
-This guidance creates a scalable environment in AWS to prepare genomic, clinical, mutation, expression and imaging data for large-scale analysis and perform interactive queries against a data lake. This solution demonstrates how to 1) build, package, and deploy libraries used for genomics data conversion, 2) provision serverless data ingestion pipelines for multi-modal data preparation and cataloging, 3) visualize and explore clinical data through an interactive interface, and 4) run interactive analytic queries against a multi-modal data lake. This solution also demonstrates how to use AWS Omics to create and work with a Sequence Store, Reference Store and Variant Store in a multi-modal context.
+This guidance creates a scalable environment in AWS to prepare genomic, clinical, mutation, expression and imaging data for large-scale analysis and perform interactive queries against a data lake. This solution demonstrates how to 1) build, package, and deploy libraries used for genomics data conversion, 2) provision serverless data ingestion pipelines for multi-modal data preparation and cataloging, 3) visualize and explore clinical data through an interactive interface, and 4) run interactive analytic queries against a multi-modal data lake. This solution also demonstrates how to annotate variants with Ensembl VEP in an AWS HealthOmics workflow and query the results as Apache Iceberg tables in Amazon S3 Tables, alongside the clinical and imaging data.
 
 # Setup
 You can setup the solution in your account by clicking the "Deploy sample code on Console" button on the [solution home page](https://aws.amazon.com/solutions/guidance/multi-omics-and-multi-modal-data-integration-and-analysis/).
@@ -94,30 +94,23 @@ The overall file structure for the application.
 ├── LICENSE.txt
 ├── NOTICE.txt
 ├── README.md
-├── buildspec.yml
-├── deploy.sh
 ├── deployment
 │   ├── build-s3-dist.sh
+│   ├── check_template_copies.py
+│   ├── copy-static-files.sh
+│   ├── run-unit-tests.sh
+│   └── template-copies.txt
 │── source
 │   ├── GenomicsAnalysisCode
 │   │   ├── TCIA_etl.yaml
 │   │   ├── code_cfn.yml
 │   │   ├── copyresources_buildspec.yml
-│   │   ├── omics_cfn.yml
-│   │   ├── omicsresources_buildspec.yml
 │   │   ├── quicksight_cfn.yml
 │   │   ├── resources
 │   │   │   ├── notebooks
 │   │   │   │   ├── cohort-building.ipynb
 │   │   │   │   ├── runbook.ipynb
 │   │   │   │   └── summarize-tcga-datasets.ipynb
-│   │   │   ├── omics
-│   │   │   │   ├── create_annotation_store_lambda.py
-│   │   │   │   ├── create_reference_store_lambda.py
-│   │   │   │   ├── create_variant_store_lambda.py
-│   │   │   │   ├── import_annotation_lambda.py
-│   │   │   │   ├── import_reference_lambda.py
-│   │   │   │   └── import_variant_lambda.py
 │   │   │   └── scripts
 │   │   │       ├── create_tcga_summary.py
 │   │   │       ├── image_api_glue.py
@@ -125,9 +118,11 @@ The overall file structure for the application.
 │   │   │       ├── tcga_etl_common_job.py
 │   │   │       └── transfer_tcia_images_glue.py
 │   │   ├── run_crawlers.sh
-│   │   └── setup
-│   │       ├── lambda.py
-│   │       └── requirements.txt
+│   │   ├── s3tables_cfn.yml
+│   │   ├── setup
+│   │   │   ├── lambda.py
+│   │   │   └── requirements.txt
+│   │   └── vep_cfn.yml
 │   ├── GenomicsAnalysisPipe
 │   │   └── pipe_cfn.yml
 │   ├── GenomicsAnalysisZone
@@ -136,8 +131,13 @@ The overall file structure for the application.
 │   ├── setup.sh
 │   ├── setup_cfn.yml
 │   └── teardown.sh
-├── template_cfn.yml
 ```
+
+`vep_cfn.yml` and `s3tables_cfn.yml` are kept byte-identical to their copies in
+the companion workshop repository. `deployment/check_template_copies.py` asserts
+this against the hashes recorded in `deployment/template-copies.txt`. Edit the
+workshop copy, then run `deployment/check_template_copies.py --update` to
+re-copy it here and refresh the manifest, rather than letting the two drift.
 
 ***
 

@@ -76,6 +76,16 @@ Resources:
   RunbookRole:
     Type: AWS::IAM::Role
     Properties:
+      # Named explicitly, because the S3 Tables stack has to grant Lake Formation
+      # permissions to this role by name and CloudFormation-generated names are
+      # not knowable from another stack. The pipeline passes this same value as
+      # that stack's ParticipantRoleName. It used to pass "${ResourcePrefix}",
+      # which names no role at all ("GenomicsAnalysis" does not exist), so every
+      # grant went to a principal that was never going to query anything while
+      # the notebook -- running as this role -- was denied.
+      # Region-qualified: IAM is a global namespace and this solution is
+      # deployable in more than one region of the same account.
+      RoleName: !Sub ${ResourcePrefixLowercase}-runbook-${AWS::Region}
       AssumeRolePolicyDocument:
         Version: 2012-10-17
         Statement:
@@ -191,6 +201,86 @@ Resources:
                   - athena:GetWorkGroup
                 Resource:
                   - !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ResourcePrefixLowercase}-${AWS::Region}
+                  # runbook.ipynb queries the Iceberg tables through the workgroup
+                  # the S3 Tables stack creates ("<prefix>-workgroup"), not the
+                  # cohort-building workgroup above ("<prefix>-<region>"). Both are
+                  # listed because the two notebooks on this instance use one each.
+                  - !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ResourcePrefixLowercase}-workgroup
+
+        # Everything below is what runbook.ipynb needs to read the two Iceberg
+        # tables. The Variant/Annotation Store tables it used to query were plain
+        # Glue tables in this stack's own database, so the glue_table_access and
+        # s3_access policies above were sufficient; S3 Tables is a different data
+        # path (its own service, its own federated catalog, its own result bucket)
+        # and none of it was reachable before.
+        - PolicyName: s3tables_read_access
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              # Read-only: the notebook only runs SELECTs. The loader, which does
+              # write, has its own role in the S3 Tables stack.
+              - Effect: Allow
+                Action:
+                  - s3tables:GetTableBucket
+                  - s3tables:ListNamespaces
+                  - s3tables:GetNamespace
+                  - s3tables:ListTables
+                  - s3tables:GetTable
+                  - s3tables:GetTableData
+                  - s3tables:GetTableMetadataLocation
+                Resource:
+                  # The table bucket name is fixed by the S3 Tables stack and is
+                  # not derived from this stack's prefix, so it cannot be narrowed
+                  # further from here without duplicating that stack's naming.
+                  - !Sub arn:aws:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/*
+        - PolicyName: s3tables_catalog_access
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              # Athena resolves the table through the federated catalog
+              # "s3tablescatalog/<table-bucket>", which is a separate Glue
+              # resource hierarchy from this stack's own database.
+              - Effect: Allow
+                Action:
+                  - glue:GetCatalog
+                  - glue:GetCatalogs
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                Resource:
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/s3tablescatalog/*
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/s3tablescatalog/*
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/s3tablescatalog/*
+              # Lake Formation authorises the actual read. The grant itself is made
+              # by the S3 Tables stack to this role by name (its
+              # ParticipantRoleName parameter).
+              - Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                Resource: '*'
+        - PolicyName: athena_results_access
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              # The genomics workgroup writes query results to its own bucket
+              # ("athena-results-<region>-<account>" by default), not to the data
+              # lake bucket covered by s3_access above. Without this, every query
+              # fails when Athena tries to stage the result.
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::athena-results-${AWS::Region}-${AWS::AccountId}
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::athena-results-${AWS::Region}-${AWS::AccountId}/*
 
         - PolicyName: cfn_access
           PolicyDocument:

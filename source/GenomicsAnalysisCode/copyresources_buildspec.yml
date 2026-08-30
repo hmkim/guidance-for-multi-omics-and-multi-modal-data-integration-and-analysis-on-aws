@@ -1,13 +1,29 @@
 version: 0.2
+# There is no install phase: the build below is one `aws s3 sync`, and the AWS CLI
+# is pre-installed on every CodeBuild managed image. What was here did nothing but
+# add failure modes.
+#
+#   runtime-versions: python 3.8 -- the project runs on aws/codebuild/standard:5.0
+#     (see pipe_cfn.yml), and no current managed image offers 3.8 at all; the
+#     lowest on offer is 3.9. It was correct against the standard:4.0 (Ubuntu
+#     18.04) image this originally shipped on, and was left behind by the image
+#     bump. Nothing here is Python, so the declaration is dropped rather than
+#     retargeted.
+#   apt-key add + apt-get update -- fetched a Google signing key and refreshed apt
+#     for a sync that installs nothing. The companion workshop hit exactly this:
+#     on standard:4.0 the pre-baked Corretto key had expired, `apt-get update`
+#     exited 100, and CopyResources took the whole pipeline down at RunOrder 1.
 phases:
-  install:
-    runtime-versions:
-          python: 3.8
-    commands:
-      - wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | apt-key add -
-      - apt-get update -y
   build:
     commands:
+      # Syncs to the bucket ROOT, which is why resources/lambda-assets/ lands at
+      # s3://${RESOURCES_BUCKET}/lambda-assets/ -- exactly the CdkAssetsPrefix
+      # default that s3tables_cfn.yml uses (pipe_cfn.yml overrides only
+      # CdkAssetsBucket). Those two zips are the CDK custom-resource provider
+      # bundles; nothing in this repo rebuilds them, and TableBucketProvider has
+      # no Condition, so CreateS3TablesStack fails at CREATE without them. This
+      # action is RunOrder 1 and that stack is RunOrder 5, so they are in place
+      # in time.
       - aws s3 sync ./resources s3://${RESOURCES_BUCKET} --size-only
 artifacts:
   files:
